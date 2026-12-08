@@ -97,14 +97,19 @@ export function DesktopBrowserPane({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     if (!desktop || !panelId) return;
     let active = true;
+    let receivedState = false;
     setAddress(DEFAULT_BROWSER_URL);
     void desktop.browser.getState(panelId).then((state) => {
-      if (!active) return;
+      if (!active || receivedState) return;
+      setPanels((current) => current.map((panel) => panel.panelId === state.panelId ? state : panel));
       setBrowserState(state);
       if (state.url) setAddress(state.url);
     });
     const unsubscribe = desktop.browser.onStateChanged((state) => {
+      if (state.sessionId !== sessionId) return;
+      setPanels((current) => current.map((panel) => panel.panelId === state.panelId ? state : panel));
       if (state.panelId !== panelId) return;
+      receivedState = true;
       setBrowserState(state);
       if (!addressFocusedRef.current && state.url) setAddress(state.url);
     });
@@ -112,7 +117,7 @@ export function DesktopBrowserPane({ sessionId }: { sessionId: string }) {
       active = false;
       unsubscribe();
     };
-  }, [desktop, panelId]);
+  }, [desktop, panelId, sessionId]);
 
   useEffect(() => {
     if (!desktop || !panelId || !viewportRef.current) return;

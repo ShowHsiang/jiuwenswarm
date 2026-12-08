@@ -1828,7 +1828,12 @@ function startBrowserEndpointsPublisher() {
   if (!hasCdp || !browserTargetResolver) return;
   writeBrowserEndpointsFile();
   if (browserEndpointsTimer) clearInterval(browserEndpointsTimer);
-  browserEndpointsTimer = setInterval(writeBrowserEndpointsFile, BROWSER_ENDPOINTS_HEARTBEAT_MS);
+  browserEndpointsTimer = setInterval(() => {
+    writeBrowserEndpointsFile();
+    // Reconcile leases even when an MCP process exits without DELETE or a page event.
+    // Reuse the endpoint heartbeat; a live lease must continue to report busy.
+    if (browserViews.size) emitBrowserPanels();
+  }, BROWSER_ENDPOINTS_HEARTBEAT_MS);
   browserEndpointsTimer.unref();
 }
 
