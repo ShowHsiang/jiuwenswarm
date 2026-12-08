@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
+import { describeDuplexError, duplexErrorDetail } from "./duplexErrorMessage";
 
 import type { ApplicationPluginTaskRuntimeProps } from "../../../channels/web/frontend/src/applicationPlugins/types";
 import { useTaskFullDuplexEnabled } from "../../../channels/web/frontend/src/features/taskFullDuplex/featureFlag";
@@ -25,10 +26,10 @@ import {
 } from "../../../channels/web/frontend/src/features/tool-events/toolEventNormalizer";
 import { getFileIdentityKey } from "../../../channels/web/frontend/src/utils/fileDownloadDedup";
 import { TaskDuplexJobs } from "./taskDuplexJobs";
-import { describeDuplexError } from "./duplexErrorMessage";
 import { applyDuplexSubagentEvent } from "./duplexSubagentEvents";
 import {
   registerTaskFullDuplexController,
+  ensureTaskFullDuplexConversation,
   setTaskFullDuplexRuntimeError,
   setTaskFullDuplexRuntimeState,
   setTaskDuplexScreenSharing,
@@ -114,34 +115,64 @@ type PersistedTimelineEvent = Record<string, unknown> & {
 type HistoryQueue = {
   events: Record<string, unknown>[];
   writing?: Promise<void>;
+  accepted: Set<unknown>;
 };
 const historyQueues = new Map<string, HistoryQueue>();
 
+function removeHistoryEvent(sessionId: string, queue: HistoryQueue, event: Record<string, unknown>): void {
+  queue.events = queue.events.filter((item) => item !== event);
+  queue.accepted.delete(event.event_id);
+  if (!queue.events.length && historyQueues.get(sessionId) === queue) historyQueues.delete(sessionId);
+}
+
+function historySyncFailed(error: unknown): void {
+  console.warn("Failed to persist Full-duplex timeline event:", error);
+  setTaskFullDuplexRuntimeError(describeDuplexError(
+    `历史同步失败：${duplexErrorDetail(error, { method: "video.conversation.append" })}`, "history",
+  ));
+}
+
 function writeHistory(sessionId: string, queue: HistoryQueue): Promise<void> {
   if (queue.writing) return queue.writing;
-  const writing = (async () => {
-    // Retain the failed event and its ID so retries remain ordered and idempotent.
-    while (queue.events.length) {
-      await webRequest("video.conversation.append", queue.events[0]);
-      queue.events.shift();
+  const writing = Promise.resolve().then(async () => {
+    // Wait only for acceptance before sending the next event. Disk confirmation
+    // runs independently and never gates starting media or sending typed input.
+    const attempted = new Set<unknown>();
+    while (true) {
+      const event = queue.events.find((item) => !queue.accepted.has(item.event_id) && !attempted.has(item.event_id));
+      if (!event) break;
+      attempted.add(event.event_id);
+      const response = await webRequest<{ accepted?: boolean; persisted?: boolean }>(
+        "video.conversation.append", event, { timeoutMs: 0 },
+      );
+      if (response.persisted) {
+        removeHistoryEvent(sessionId, queue, event);
+        continue;
+      }
+      if (!response.accepted) throw new Error("历史服务未确认接收事件");
+      queue.accepted.add(event.event_id);
+      void webRequest<{ persisted?: boolean }>("video.conversation.append", {
+        ...event, wait_for_persistence: true,
+      }, { timeoutMs: 0 }).then((receipt) => {
+        if (!receipt.persisted) throw new Error("历史服务未确认保存事件");
+        removeHistoryEvent(sessionId, queue, event);
+      }).catch((error) => {
+        queue.accepted.delete(event.event_id);
+        historySyncFailed(error);
+      });
     }
-  })();
+  });
   queue.writing = writing;
-  void writing.then(() => {
+  void writing.then(() => { queue.writing = undefined; }, (error) => {
     queue.writing = undefined;
-    if (queue.events.length) void writeHistory(sessionId, queue);
-    else if (historyQueues.get(sessionId) === queue) historyQueues.delete(sessionId);
-  }, (error) => {
-    queue.writing = undefined;
-    console.warn("Failed to persist Full-duplex timeline event:", error);
+    historySyncFailed(error);
   });
   return writing;
 }
 
-export async function flushConversationHistory(sessionId: string): Promise<void> {
-  while (historyQueues.has(sessionId)) {
-    await writeHistory(sessionId, historyQueues.get(sessionId)!);
-  }
+export async function retryConversationHistory(sessionId: string): Promise<void> {
+  const queue = historyQueues.get(sessionId);
+  if (queue) void writeHistory(sessionId, queue);
 }
 
 function timelineEventId(): string {
@@ -165,7 +196,7 @@ function persistTimelineEvent(
   event: PersistedTimelineEvent,
 ): void {
   if (!sessionId || sessionId === "new") return;
-  const queue = historyQueues.get(sessionId) ?? { events: [] };
+  const queue = historyQueues.get(sessionId) ?? { events: [], accepted: new Set() };
   queue.events.push({ ...event, session_id: sessionId, event_id: timelineEventId() });
   historyQueues.set(sessionId, queue);
   void writeHistory(sessionId, queue);
@@ -186,7 +217,6 @@ export function TaskFullDuplexRuntime({
   const runtimeSessionIdRef = useRef<string | null>(null);
   const processedCoreProgressRef = useRef<Map<string, Set<number>>>(new Map());
   const conversationJobsRef = useRef(new TaskDuplexJobs());
-  const pollingJobsRef = useRef(new Set<string>());
   const coreToolIdsRef = useRef<Map<string, Map<string, string>>>(new Map());
   const deliveredFilesRef = useRef(new Map<string, Map<string, string>>());
   const persistedAssistantStreamsRef = useRef<Set<string>>(new Set());
@@ -375,11 +405,10 @@ export function TaskFullDuplexRuntime({
         stored_status: stored?.status, stored_sequence: stored?.sequence,
         stored_queue_version: stored?.queueVersion, stored_queue_position: stored?.queuePosition,
       });
-      if (runtimeSessionIdRef.current === targetSessionId)
-        panelRef.current?.deliverTaskInteraction(payload);
-      if (payload.replay) return;
-      if (payload.interaction && runtimeSessionIdRef.current === targetSessionId)
-        panelRef.current?.deliverQuestion(payload);
+      if (payload.replay) {
+        processedCoreProgressRef.current.set(jobId, new Set(entries.map(entry => entry.sequence)));
+        return;
+      }
       const processed =
         processedCoreProgressRef.current.get(jobId) || new Set<number>();
       processedCoreProgressRef.current.set(jobId, processed);
@@ -621,7 +650,6 @@ export function TaskFullDuplexRuntime({
 
   // Subscribe and recover both progress and final answers independently of media lifetime.
   useEffect(() => {
-    let disposed = false;
     const unsubscribe = (
       ["started", "progress", "completed", "failed", "cancelled"] as const
     ).map((event) =>
@@ -629,29 +657,7 @@ export function TaskFullDuplexRuntime({
         handleCoreAgentProgress(event, payload),
       ),
     );
-    const timer = window.setInterval(() => {
-      for (const { payload } of conversationJobsRef.current.pending()) {
-        const jobId = payload.job_id!;
-        if (pollingJobsRef.current.has(jobId)) continue;
-        pollingJobsRef.current.add(jobId);
-        void webRequest<SearchJobPayload>(
-          "video.search.status",
-          {
-            job_id: jobId,
-            search_session_id: payload.search_session_id,
-          },
-          { timeoutMs: 5000 },
-        )
-          .then((payload) => {
-            if (!disposed) handleCoreAgentProgress("progress", payload);
-          })
-          .catch(() => undefined)
-          .finally(() => pollingJobsRef.current.delete(jobId));
-      }
-    }, 3000);
     return () => {
-      disposed = true;
-      window.clearInterval(timer);
       unsubscribe.forEach((off) => off());
     };
   }, [handleCoreAgentProgress]);
@@ -660,9 +666,10 @@ export function TaskFullDuplexRuntime({
     if (!sessionId || sessionId === "new") return;
     let disposed = false;
     let loading = false;
+    let refreshPending = false;
     const scope = conversationJobsRef.current.bind(sessionId);
     const recover = async () => {
-      if (loading) return;
+      if (loading) { refreshPending = true; return; }
       loading = true;
       try {
         let offset: number | null = 0;
@@ -674,21 +681,32 @@ export function TaskFullDuplexRuntime({
           }
           offset = page.next_offset;
         }
-      } catch { /* Next connection/poll retries the persisted snapshot. */ }
-      finally { loading = false; }
+      } catch { /* Reconnect or the next history load retries the snapshot. */ }
+      finally {
+        loading = false;
+        if (refreshPending && !disposed) { refreshPending = false; void recover(); }
+      }
     };
     void recover();
-    const timer = window.setInterval(() => void recover(), 10000);
-    return () => { disposed = true; window.clearInterval(timer); };
+    const offConnection = webClient.onStateChange((state) => {
+      if (state === "ready") void retryConversationHistory(sessionId);
+      if (state === "ready") void recover();
+    });
+    const offHistory = useChatStore.subscribe((state, previous) => {
+      if (previous.runtimes[sessionId]?.isLoadingHistory && !state.runtimes[sessionId]?.isLoadingHistory)
+        void recover();
+    });
+    return () => { disposed = true; offConnection(); offHistory(); };
   }, [sessionId, handleCoreAgentProgress]);
 
-  // Typed-chat approval cards are not duplex jobs; forward them so voice can answer them too.
-  const chatApprovalsRef = useRef(new Map<string, { request_id: string; source?: string; questions?: unknown[] }>());
+  // The native question queue owns both typed and delegated cards, including history restoration.
+  const chatApprovalsRef = useRef(new Map<string, { request_id: string; duplexJobId?: string; source?: string; questions?: unknown[] }>());
   const syncChatApprovals = useCallback(() => {
     const target = runtimeSessionIdRef.current;
-    const pending = new Map<string, { request_id: string; source?: string; questions?: unknown[] }>();
-    for (const card of (target && useChatStore.getState().getRuntime(target)?.pendingQuestions) || []) {
-      if (!card.duplexJobId && card.source && APPROVAL_SOURCES.has(card.source)) pending.set(card.request_id, card);
+    const pending = new Map<string, { request_id: string; duplexJobId?: string; source?: string; questions?: unknown[] }>();
+    for (const card of ((target && useChatStore.getState().getRuntime(target)?.pendingQuestions) || []).slice(0, 1)) {
+      if (card.source !== "permission_interrupt" && (APPROVAL_SOURCES.has(card.source || "")
+          || ["", "ask_user", "ask_user_interrupt"].includes(card.source || ""))) pending.set(card.request_id, card);
     }
     for (const [id, card] of chatApprovalsRef.current)
       if (!pending.has(id)) panelRef.current?.deliverChatApproval({ ...card, state: "answered" });
@@ -704,7 +722,7 @@ export function TaskFullDuplexRuntime({
       runtimeSessionIdRef.current = targetSessionId;
       chatApprovalsRef.current = new Map();
       syncChatApprovals();
-      await flushConversationHistory(targetSessionId);
+      void retryConversationHistory(targetSessionId);
       return conversationJobsRef.current.bind(targetSessionId);
     }, cancelSessionTasks);
   }, [syncChatApprovals]);
@@ -729,10 +747,16 @@ export function TaskFullDuplexRuntime({
     <TaskFullDuplexControls />
     <VideoLivePanel
       ref={setPanelRef}
-      headless
-      onConversationItem={(role, text, presentation) => {
-        const targetSessionId = runtimeSessionIdRef.current || sessionId;
-        if (!targetSessionId) return;
+      prepareConversation={async (text) => {
+        const target = await ensureTaskFullDuplexConversation(text);
+        return target ? conversationJobsRef.current.bind(target) : undefined;
+      }}
+      onConversationItem={async (role, text, presentation) => {
+        let targetSessionId = runtimeSessionIdRef.current || sessionId;
+        if (!targetSessionId || targetSessionId === "new")
+          targetSessionId = await ensureTaskFullDuplexConversation(role === "user" ? text : undefined)
+            .catch((error) => { setTaskFullDuplexRuntimeError(duplexErrorDetail(error)); return null; });
+        if (!targetSessionId || targetSessionId === "new") return;
         onConversationItem(targetSessionId, role, text, presentation);
         persistTimelineEvent(targetSessionId, {
           kind: role,
@@ -741,9 +765,12 @@ export function TaskFullDuplexRuntime({
           timestamp: Date.now() / 1_000,
         });
       }}
-      onAssistantStream={(update) => {
-        const targetSessionId = runtimeSessionIdRef.current || sessionId;
-        if (!targetSessionId) return;
+      onAssistantStream={async (update) => {
+        let targetSessionId = runtimeSessionIdRef.current || sessionId;
+        if (!targetSessionId || targetSessionId === "new")
+          targetSessionId = await ensureTaskFullDuplexConversation()
+            .catch((error) => { setTaskFullDuplexRuntimeError(duplexErrorDetail(error)); return null; });
+        if (!targetSessionId || targetSessionId === "new") return;
         onAssistantStream(targetSessionId, update);
         if (!update.final || !update.content.trim()) return;
         const persistenceKey = `${targetSessionId}:${update.streamId}`;

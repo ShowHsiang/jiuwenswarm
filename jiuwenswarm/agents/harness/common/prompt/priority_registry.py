@@ -26,6 +26,7 @@ class SystemPromptPriority(IntEnum):
 
     # Tool, skill, and orchestration policy.
     TOOLS = 30
+    EXTENSION_PACKAGE_MANAGEMENT = 32
     SKILLS = 40
     SYMPHONY = 42
     TTSE_FACTS_TIPS = 43
@@ -42,6 +43,7 @@ class SystemPromptPriority(IntEnum):
     # Workspace and tool-disclosure policy.
     WORKSPACE = 70
     TOOL_NAVIGATION = 72
+    PTC_PROGRAMMATIC_TOOLS = 74
     PROGRESSIVE_TOOL_RULES = 75
     HEARTBEAT = 78
     TASK_TOOL = 80
@@ -89,6 +91,7 @@ _SECTION_PRIORITIES = MappingProxyType({
     "identity": SystemPromptPriority.IDENTITY,
     "safety": SystemPromptPriority.SAFETY,
     "tools": SystemPromptPriority.TOOLS,
+    "extension_package_management": SystemPromptPriority.EXTENSION_PACKAGE_MANAGEMENT,
     "skills": SystemPromptPriority.SKILLS,
     "ttse_facts_tips": SystemPromptPriority.TTSE_FACTS_TIPS,
     "memory": SystemPromptPriority.MEMORY,
@@ -96,6 +99,7 @@ _SECTION_PRIORITIES = MappingProxyType({
     "external_memory": SystemPromptPriority.EXTERNAL_MEMORY,
     "workspace": SystemPromptPriority.WORKSPACE,
     "tool_navigation": SystemPromptPriority.TOOL_NAVIGATION,
+    "ptc_programmatic_tools": SystemPromptPriority.PTC_PROGRAMMATIC_TOOLS,
     "progressive_tool_rules": SystemPromptPriority.PROGRESSIVE_TOOL_RULES,
     "heartbeat": SystemPromptPriority.HEARTBEAT,
     "subagent_tools": SystemPromptPriority.SUBAGENT_TOOLS,

@@ -11,6 +11,7 @@ semantics the host relies on.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,6 +35,8 @@ from jiuwenswarm.diagnosis.attribution_engine import (
     _flatten_span,
     _prepare_nodes,
     _render_llm_line,
+    _design_suggestion,
+    _improvement_kwargs,
     _translate_evolution_judge,
     _translate_reward_failure_causes,
 )
@@ -173,15 +176,16 @@ async def test_real_hierarchy_runs_before_parse_and_is_kept_in_result(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["exception", "failed", "degraded"])
+@pytest.mark.parametrize("mode", ["exception", "failed", "degraded", "merge_failed"])
 async def test_summary_failure_and_degradation_are_visible_without_losing_diagnosis(monkeypatch, mode):
     import jiuwenswarm.diagnosis.attribution_engine as module
 
     async def summarize(**kwargs):
         if mode == "exception":
             raise ValueError("duplicate input")
-        return SummaryTree(trajectory_summary="partial" if mode == "degraded" else "",
-                           status=mode, warnings=[{"code": "test_warning", "message": "evidence incomplete"}])
+        status = "degraded" if mode == "merge_failed" else mode
+        return SummaryTree(trajectory_summary="partial" if status == "degraded" else "",
+                           status=status, warnings=[{"code": mode, "message": "evidence incomplete"}])
 
     async def parse(*args, **kwargs):
         return _parsed()
@@ -201,9 +205,12 @@ async def test_summary_failure_and_degradation_are_visible_without_losing_diagno
     snapshot = _snapshot([_chat_record(0, 1000, 2000)])
     result = await engine.run(_inputs(snapshot, [SubjectRange("main", 0, 10**9)]), emit)
     assert result.error is None
-    assert result.summary_tree["status"] == ("failed" if mode == "exception" else mode)
+    expected_status = {"exception": "failed", "merge_failed": "degraded"}.get(mode, mode)
+    assert result.summary_tree["status"] == expected_status
     lines = [event.text_delta or "" for event in events if event.stage_id == "trajectory_summary"]
-    assert any(("摘要存在不完整项" if mode == "degraded" else "摘要生成失败") in line for line in lines)
+    expected_notice = {"degraded": "已保留可用摘要", "merge_failed": "部分摘要未能归并"}
+    assert any(expected_notice.get(mode, "摘要暂未生成") in line for line in lines)
+    assert all("duplicate input" not in line and "evidence incomplete" not in line for line in lines)
     assert result.summary_tree["warnings"]
 
 
@@ -1097,3 +1104,21 @@ def test_production_host_runs_diagnoses_with_the_attribution_core_engine() -> No
     from jiuwenswarm.server.diagnosis.host import build_diagnosis_engine
 
     assert isinstance(build_diagnosis_engine(), AttributionCoreEngine)
+
+
+def test_only_a_game_carries_a_design_suggestion() -> None:
+    diagnosis = SimpleNamespace(run_meta={"reward": {"artifact_improvement": "下一版开局先选守桥还是守坡。"}})
+
+    assert _design_suggestion(diagnosis) == "下一版开局先选守桥还是守坡。"
+    assert _design_suggestion(SimpleNamespace(run_meta={"reward": {}})) is None
+    assert _design_suggestion(SimpleNamespace(run_meta={})) is None
+
+
+def test_improvement_flag_matches_the_core_that_is_installed() -> None:
+    from openjiuwen.agent_evolving.attribution import run_diagnosis
+
+    flag = _improvement_kwargs()
+    if "generate_improvements" in inspect.signature(run_diagnosis).parameters:
+        assert flag == {"generate_improvements": True}
+    else:
+        assert flag == {}

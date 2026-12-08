@@ -5,14 +5,19 @@ import json
 import logging
 import time
 from typing import Any
+from uuid import uuid4
 
-from jiuwenswarm.common.e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
+from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
+
 from jiuwenswarm.extensions.video_duplex.backend.tasks import TaskService, TaskStore
 from jiuwenswarm.extensions.video_duplex.backend.tasks.service import TaskModification
 from jiuwenswarm.extensions.video_duplex.backend.tasks.store import task_database
+from jiuwenswarm.runtime.tool_calls.types import ToolExecutionContext
+from jiuwenswarm.server.runtime.session.core_receipts import receipt_payload
+from jiuwenswarm.server.runtime.video_task.diagnostics import receipt_state, task_state, trace_task
+
 from .tasks.errors import QueueVersionConflict, TaskRevisionConflict, TaskNotFound
 from .tasks.interactions import approval_cards, approval_option_labels, voice_approval_answers
-from .tasks.diagnostics import receipt_state, task_state, trace_task
 from .tasks.prompts import (
     EMPTY_QUERY_INSTRUCTIONS,
     QUEUE_CONFLICT_INSTRUCTIONS,
@@ -21,8 +26,8 @@ from .tasks.prompts import (
     REVISION_CONFLICT_INSTRUCTIONS,
     task_query_instructions,
 )
-from .qwen_omni_tools import delegate_matches_input, parse_qwen_omni_tool_call
-from .core_receipts import receipt_payload
+from .settings import realtime_provider
+from .tool_adapters.qwen_rpc import execute_qwen_rpc
 
 logger = logging.getLogger(__name__)
 EVENT_SEND_TIMEOUT = 2
@@ -81,14 +86,14 @@ async def task_login_credential_ref(ws: Any, target: dict[str, Any]) -> str:
 
 async def task_agent_query(client, method, params, session, owner, *, metadata=None):
     """Read from the routed AgentServer, never from Gateway's local session tree."""
-    from e2a.gateway_normalize import e2a_from_agent_fields
+    from jiuwenswarm.common.e2a.request_wire import e2a_from_agent_fields
 
     client = client.get("value") if isinstance(client, dict) else client
     if client is None:
         raise RuntimeError("AgentServer client is unavailable")
     response = await client.send_request(
         e2a_from_agent_fields(
-            request_id="task-query-" + str(time.time_ns()),
+            request_id="task-query-" + uuid4().hex,
             req_method=method, params=params, session_id=session,
             user_id=owner or None, channel_id="video_tool", timestamp=time.time(),
             metadata=metadata,
@@ -177,6 +182,7 @@ class AgentTaskExecutor:
             InteractionPending,
             ExecutionUncertain,
         )
+        from jiuwenswarm.extensions.video_duplex.backend.tasks.errors import CoreExecutionError
 
         try:
             result = await self._run(task, progress, context)
@@ -211,6 +217,11 @@ class AgentTaskExecutor:
         except InteractionPending:
             await self.wait_settled(task)
             raise
+        except CoreExecutionError:
+            current = self.store.read(task["id"])
+            if current.get("execution_bound") and not current.get("execution_settled"):
+                await self.wait_settled(task)
+            raise
         except Exception as exc:
             current = self.store.read(task["id"])
             if current.get("execution_bound") and not current.get("execution_settled"):
@@ -229,23 +240,24 @@ class AgentTaskExecutor:
         )
         return bool(payload.get("pending"))
 
+    async def interaction_state(self, task):
+        """Read the original card independently of its suspended output stream."""
+        from jiuwenswarm.common.schema.message import ReqMethod
+
+        interaction = task["interaction"]
+        params = {"interaction_id": interaction["request_id"],
+                  "interrupt_id": interaction.get("interrupt_id")}
+        if interaction.get("card_binding"):
+            params["card_binding"] = interaction["card_binding"]
+        return await task_agent_query(
+            self.client, ReqMethod.VOICE_TASK_PENDING_INTERRUPT, params,
+            task["core_session_id"], task["owner"],
+        )
+
     async def wait_settled(self, task):
         """Retain ownership until Core confirms settlement, including suspended turns."""
-        from .tasks.service import RECONCILE_INTERVAL
-
-        next_probe = time.monotonic() + RECONCILE_INTERVAL
         while not self.store.read(task["id"])["execution_settled"]:
             await asyncio.sleep(0.05)
-            if time.monotonic() < next_probe:
-                continue
-            try:
-                if await self.reconciliation_ready():
-                    # A lost push must not strand the queue. Probe only; never stop or replay work.
-                    await self.cancel(task, probe=True)
-            except Exception:
-                logger.warning("Settlement probe failed for %s; retaining execution ownership", task["id"],
-                               exc_info=True)
-            next_probe = time.monotonic() + RECONCILE_INTERVAL
 
     @staticmethod
     def answer_input(task):
@@ -281,7 +293,7 @@ class AgentTaskExecutor:
         )
 
     async def answer(self, task):
-        from jiuwenswarm.common.e2a.gateway_normalize import e2a_from_agent_fields
+        from jiuwenswarm.common.e2a.request_wire import e2a_from_agent_fields
 
         request = self.answer_input(task).to_agent_request()
         client = (
@@ -364,94 +376,144 @@ class AgentTaskExecutor:
             return False
 
     async def reconcile(self, task):
-        """Query once; transport success is not a successful task outcome."""
+        """Recheck live executions; retain only confirmed settlement receipts."""
         key = task["request_id"]
-        if key not in self.reconciliation_outcomes:
-            try:
-                self.reconciliation_outcomes[key] = await self._reconcile_once(task)
-            except Exception as exc:
-                self.reconciliation_outcomes[key] = {
-                    "status": "failed", "error": "无法核对执行结果: " + str(exc)[:500],
-                }
-        return self.reconciliation_outcomes[key]
+        if key in self.reconciliation_outcomes:
+            return self.reconciliation_outcomes[key]
+        outcome = await self._reconcile_once(task)
+        if outcome.get("settled"):
+            self.reconciliation_outcomes[key] = outcome
+        return outcome
 
     async def _reconcile_once(self, task):
-        response = await self._send_cancel_request(task, probe=True)
-        payload = response.payload or {}
-        if not response.ok or payload.get("success") is False:
-            return {"status": "failed", "error": "无法核对执行结果: " + str(
-                payload.get("code") or payload.get("error") or "Core rejected the query"
-            )[:500]}
-        status = payload.get("managed_task_status")
-        if status is None:
-            # Compatibility with Core versions that only report execution presence.
-            status = "unknown" if payload.get("managed_task_settled") else (
-                "running" if payload.get("managed_task_settled") is False else "unknown"
-            )
-        return {"status": status, "result": payload.get("managed_task_result"),
-                "error": payload.get("error", ""), "settled": bool(payload.get("managed_task_settled"))
-                or status in {"completed", "failed", "cancelled"}}
+        from jiuwenswarm.common.schema.message import ReqMethod
 
-    async def _send_cancel_request(self, task, *, probe):
-        from jiuwenswarm.common.e2a.gateway_normalize import e2a_from_agent_fields
+        metadata = await task_agent_query(
+            self.client, ReqMethod.SESSION_GET_METADATA,
+            {"session_id": task["core_session_id"], "enable_writeback": False},
+            task["core_session_id"], task["owner"],
+        )
+        if str(metadata.get("user_id") or "").strip() != task["owner"]:
+            raise ValueError("Task session is unavailable to this user")
+        runtime = metadata.get("runtime") or {}
+        executions = runtime.get("executions") or []
+        roots = [e for e in executions if e.get("request_id") == task["request_id"]]
+        owned = {e["execution_id"] for e in executions
+                 if e.get("request_id") == task["request_id"] or e.get("root_request_id") == task["request_id"]}
+        if runtime.get("recovery_pending") or not roots:
+            raise RuntimeError("Core has not confirmed the execution state")
+        while True:
+            descendants = {e["execution_id"] for e in executions if e.get("parent_execution_id") in owned}
+            if descendants.issubset(owned):
+                break
+            owned.update(descendants)
+        records = [e for e in executions if e["execution_id"] in owned]
+        if any(e.get("state") not in {"succeeded", "failed", "cancelled"} for e in records):
+            return {"status": "running", "settled": False}
+        root = roots[-1]
+        state = root["state"]
+        if state != "succeeded":
+            return {"status": "cancelled" if state == "cancelled" else "failed", "settled": True,
+                    "error": root.get("error") or ""}
+        result = task.get("observed_result")
+        if result is None:
+            result = task.get("result")
+        if result is None:
+            page = 1
+            while True:
+                history = await task_agent_query(
+                    self.client, ReqMethod.HISTORY_GET, {"session_id": task["core_session_id"], "page_idx": page},
+                    task["core_session_id"], task["owner"],
+                )
+                final = None
+                for record in history.get("messages", []):
+                    if record.get("request_id") != task["request_id"]:
+                        continue
+                    if record.get("event_type") == "chat.final" and record.get("content"):
+                        final = record
+                        break
+                if final is not None:
+                    result = {"answer": final["content"]}
+                    break
+                if page >= history.get("total_pages", 1):
+                    raise RuntimeError("Core result is not yet available in history")
+                page += 1
+        return {"status": "completed", "result": result, "settled": True}
+
+    async def _send_cancel_request(self, task):
+        from jiuwenswarm.common.e2a.request_wire import e2a_from_agent_fields
         from jiuwenswarm.common.schema.message import ReqMethod
 
         client = (
             self.client.get("value") if isinstance(self.client, dict) else self.client
         )
         request = e2a_from_agent_fields(
-            request_id=("probe-" if probe else "cancel-") + task["request_id"] + "-" + str(time.time_ns()),
-            channel_id="video_tool",
+            request_id="cancel-" + task["request_id"] + "-" + uuid4().hex,
+            channel_id="web",
             session_id=task["core_session_id"],
             req_method=ReqMethod.CHAT_CANCEL,
             user_id=task["owner"] or None,
             params={"intent": "cancel",
                     **task["request"].get("execution_target", {"mode": "agent", "work_mode": "work"}),
-                    "managed_task_request": task["request_id"],
-                    **({"managed_task_probe": True} if probe else {})},
+                    "target_request_id": task["request_id"]},
             is_stream=False,
             timestamp=time.time(),
         )
-        trace_task("cancel_rpc_sent", task=task_state(task), cancel_request_id=request.request_id, probe=probe)
+        trace_task("cancel_rpc_sent", task=task_state(task), cancel_request_id=request.request_id)
         response = await client.send_request(request)
         trace_task("cancel_rpc_response", task=task_state(task),
-                   ok=response.ok, probe=probe, payload=receipt_state(response.payload))
+                   ok=response.ok, payload=receipt_state(response.payload))
         return response
 
-    async def cancel(self, task, *, probe=False):
-        """Stop the exact request; with probe=True only ask whether Core still runs it."""
-        if not probe:
-            # Revoke unclaimed admission in the same transaction as bind.
-            with self.store.transaction() as db:
-                current = self.store.get(db, task["id"])
-                if current["request_id"] != task["request_id"]:
-                    raise RuntimeError("Task execution changed before cancellation")
-                if current["execution_cancelled"] and current["execution_settled"]:
-                    return True
-                if current["status"] == "cancelling" and not current["execution_bound"]:
-                    current.update(checkpoint_open=False, execution_settled=True,
-                                   execution_cancelled=True, output_closed=True,
-                                   sequence=current["sequence"] + 1)
-                    self.store.put(db, current)
-                    trace_task("cancel_before_execution_bound", task=task_state(current))
-                    return True
+    async def refresh_execution(self, task):
+        """Read original Runtime facts without invoking cancellation or replay."""
+        outcome = await self._reconcile_once(task)
+        if outcome.get("settled"):
+            def settle(t):
+                if t["request_id"] != task["request_id"]:
+                    return
+                t.update(
+                    execution_settled=True, execution_cancelled=outcome["status"] == "cancelled",
+                    **({"observed_result": outcome["result"]} if outcome.get("result") is not None else {}),
+                )
+                if t["status"] == "cancelling" and outcome["status"] != "cancelled":
+                    t.update(status=outcome["status"], result=outcome.get("result"), error=outcome.get("error", ""))
+            self.store.update(task["id"], settle)
 
-        response = await self._send_cancel_request(task, probe=probe)
+    async def cancel(self, task):
+        """Stop only the exact request through the original Runtime cancel API."""
+        # Revoke unclaimed admission in the same transaction as bind.
+        with self.store.transaction() as db:
+            current = self.store.get(db, task["id"])
+            if current["request_id"] != task["request_id"]:
+                raise RuntimeError("Task execution changed before cancellation")
+            if current["execution_cancelled"] and current["execution_settled"]:
+                return True
+            if current["status"] == "cancelling" and not current["execution_bound"]:
+                current.update(checkpoint_open=False, execution_settled=True,
+                               execution_cancelled=True, output_closed=True,
+                               sequence=current["sequence"] + 1)
+                self.store.put(db, current)
+                trace_task("cancel_before_execution_bound", task=task_state(current))
+                return True
+
+        response = await self._send_cancel_request(task)
         if not response.ok or (response.payload or {}).get("success") is False:
             detail = str((response.payload or {}).get("code") or (response.payload or {}).get("error") or "")[:500]
             raise RuntimeError("Agent has not confirmed the stop request" + (": " + detail if detail else ""))
-        if (response.payload or {}).get("managed_task_settled"):
-            # Core holds no binding, reporter or CUA for this request (#5486):
-            # the execution is gone, so no settle callback will ever arrive.
-            # A probe of a task the user is stopping counts as stopped (#5545).
+        if (response.payload or {}).get("stop_confirmed"):
+            if (response.payload or {}).get("matched") == 0:
+                # A known terminal execution was not cancelled by this request.
+                await self.refresh_execution(task)
+                return False
+            # The original Runtime confirmed cancellation of this exact request.
+
             def settle(t):
-                if not t["execution_settled"]:
+                if t["request_id"] == task["request_id"] and not t["execution_settled"]:
                     t.update(checkpoint_open=False, execution_settled=True,
-                             execution_cancelled=not probe or t["status"] == "cancelling")
+                             execution_cancelled=True)
             self.store.update(task["id"], settle)
             return True
-        if probe:
-            return False
         await self.wait_settled(task)
         trace_task("cancel_settled", task=task_state(self.store.read(task["id"])))
         return False
@@ -467,13 +529,12 @@ class VideoSearchManager:
         *,
         normalize_media_attachments=None,
         log_event,
-        qwen_active,
         max_concurrency=2,
         path=None,
         authorize=task_identity,
         scheduled_jobs=gateway_scheduled_jobs,
     ):
-        self.channel, self.log_event, self.qwen_active = channel, log_event, qwen_active
+        self.channel, self.log_event = channel, log_event
         self.client, self.normalize_media = agent_client, normalize_media_attachments
         self.path, self.authorize, self.concurrency = path, authorize, max_concurrency
         self._service = None
@@ -483,7 +544,6 @@ class VideoSearchManager:
         self._execution_targets = {}
         # Typed chat cards the web channel pushed, by Core session (latest only).
         self._chat_cards = {}
-        self._chat_resumed = {}
         listen = getattr(channel, "add_session_event_listener", None)
         if callable(listen):
             listen(self._on_session_event)
@@ -517,7 +577,7 @@ class VideoSearchManager:
                 self.client, ReqMethod.SESSION_GET_METADATA,
                 {"session_id": saved_session}, saved_session, owner,
             )
-            if not metadata or str(metadata.get("user_id") or "").strip() != owner:
+            if not metadata or metadata.get("archived") or str(metadata.get("user_id") or "").strip() != owner:
                 raise ValueError("Conversation is unavailable to this user")
             from .mode_routing import execution_target
 
@@ -714,11 +774,7 @@ class VideoSearchManager:
         if not session_id:
             return
         if event_name == "chat.ask_user_question":
-            previous = self._chat_cards.get(session_id)
-            if previous and previous.get("request_id") != payload.get("request_id"):
-                self._finish_chat_answer(session_id, False)
             if payload.get("source") == "permission_interrupt":
-                self._finish_chat_answer(session_id, False)
                 self._chat_cards.pop(session_id, None)
                 return
             if payload.get("duplex_job_id") or payload.get("source") != "confirm_interrupt":
@@ -730,20 +786,10 @@ class VideoSearchManager:
             if len(self._chat_cards) > 128:
                 expired = next(iter(self._chat_cards))
                 self._chat_cards.pop(expired)
-                self._finish_chat_answer(expired, False)
         elif event_name == "chat.processing_status":
-            if payload.get("is_processing"):
-                # A resumed turn consumed the card, whoever answered it.
-                self._chat_cards.pop(session_id, None)
-                self._finish_chat_answer(session_id, True)
-            elif self._service is not None:
+            if not payload.get("is_processing") and self._service is not None:
                 # A turn ended: the card was answered or a new one is up; Core decides.
                 self._service.interrupt_settled(session_id)
-
-    def _finish_chat_answer(self, session_id, applied):
-        pending = self._chat_resumed.get(session_id)
-        if pending is not None and not pending.done():
-            pending.set_result(applied)
 
     async def chat_card(self, owner, scope):
         """The typed chat card Core still waits on in this conversation, for voice."""
@@ -757,15 +803,18 @@ class VideoSearchManager:
 
         try:
             payload = await task_agent_query(
-                self.client, ReqMethod.VOICE_TASK_PENDING_INTERRUPT, {}, session, owner,
+                self.client, ReqMethod.VOICE_TASK_PENDING_INTERRUPT,
+                {"interaction_id": card["request_id"], "interrupt_id": card.get("interrupt_id")}, session, owner,
             )
         except Exception:
             logger.warning("Chat card lookup failed for %s", session, exc_info=True)
             return None
         if not payload.get("pending"):
             self._chat_cards.pop(session, None)
-            self._finish_chat_answer(session, False)
             return None
+        if self._chat_cards.get(session) is not card:
+            return None
+        card["card_binding"] = payload.get("card_binding")
         cards = approval_cards({**card, "state": "pending"}) or []
         # Same shape as a job's interaction; the answer is one of each question's option labels.
         questions = [
@@ -776,61 +825,9 @@ class VideoSearchManager:
                 "interaction": {"id": card["request_id"], "source": card["source"], "questions": questions}}
 
     async def answer_chat_card(self, ws, owner, scope, interaction_id, answers):
-        """Answer a typed chat card through the same web request a screen click sends."""
-        card = await self.chat_card(owner, scope)
-        rejected = dict(job_id="", interaction_id=interaction_id, state="rejected", applied=False)
-        if card is None or card["interaction_id"] != interaction_id:
-            return {**rejected, "error": "This card is no longer pending; query again"}
-        session = scope.removeprefix("task-duplex:")
-        payload = self._chat_cards.get(session)
-        if payload is None:
-            # Answered on screen while the card was being looked up.
-            return {**rejected, "error": "This card is no longer pending; query again"}
-        try:
-            bound = voice_approval_answers({**payload, "state": "pending"}, answers)
-        except ValueError as exc:
-            return {**rejected, "error": str(exc), "approval_cards": card["approval_cards"]}
-        submit = getattr(self.channel, "dispatch_client_request", None)
-        if ws is None or not callable(submit):
-            raise RuntimeError("This channel cannot submit a chat answer")
-        from jiuwenswarm.runtime.interaction import InteractionAnswerInput
-
-        target = self._execution_targets.get((owner, scope)) or {}
-        mode = target.get("mode") or "agent"
-        request = InteractionAnswerInput(
-            request_id="voice-answer-" + str(time.time_ns()),
-            channel_id="web",
-            session_id=session,
-            interaction_id=interaction_id,
-            answers=tuple({"custom_input": "", **answer} for answer in bound),
-            source=payload["source"],
-            interrupt_id=str(payload.get("interrupt_id") or ""),
-            approval_schema=payload.get("approval_schema") or "",
-            mode=mode,
-            work_mode="" if mode == "team.design" else target.get("work_mode", "work"),
-            project_dir=target.get("project_dir", ""),
-        ).to_agent_request()
-        if session in self._chat_resumed:
-            return {**rejected, "error": "An answer is already pending for this card"}
-        resumed = self._chat_resumed[session] = asyncio.get_running_loop().create_future()
-        try:
-            await submit(ws, "chat.send", request.params)
-            # The web request returns no result; Core resuming the turn is the confirmation.
-            applied = await resumed
-        finally:
-            if self._chat_resumed.get(session) is resumed:
-                self._chat_resumed.pop(session)
-        chosen = [a["selected_options"][0] for a in bound]
-        if not applied:
-            return {**rejected, "error": "The card is no longer pending; answer application was not confirmed"}
-        self._chat_cards.pop(session, None)
-        closed = {"session_id": session, "request_id": interaction_id}
-        await asyncio.gather(*(
-            asyncio.wait_for(self.channel.send_event(other, "video.search.confirmation_closed", closed),
-                             EVENT_SEND_TIMEOUT)
-            for key, other in list(self.subscribers.items()) if key[:2] == (owner, scope)
-        ), return_exceptions=True)
-        return dict(job_id="", interaction_id=interaction_id, state="accepted", applied=True, answers=chosen)
+        """Return intent to the browser's original question submission controller."""
+        return {"state": "client_required", "applied": False,
+                "interaction_answer": {"interaction_id": interaction_id, "answers": answers}}
 
     async def _sync_approval_card(self, ws, task, key):
         interaction = task.get("interaction") or {}
@@ -891,6 +888,32 @@ class VideoSearchManager:
 
         target = await resolve_execution_target(self.client, owner, scope)
         credential_ref = await task_login_credential_ref(ws, target)
+        return self.submit_task(
+            owner, scope, target, question=question, query=query, visual_context=visual_context,
+            frame_data_url=frame_data_url, tool_call_id=tool_call_id, tool_name=tool_name,
+            turn_id=turn_id, command_id=command_id, scheduling=scheduling, title=title,
+            credential_ref=credential_ref,
+        )
+
+    def submit_task(
+        self,
+        owner: str,
+        scope: str,
+        target: dict[str, Any],
+        *,
+        question: str,
+        query: str,
+        visual_context: str = "",
+        frame_data_url: str = "",
+        tool_call_id: str = "",
+        tool_name: str = "",
+        turn_id: str = "",
+        command_id: str = "",
+        scheduling: dict[str, Any] | None = None,
+        title: str = "",
+        credential_ref: str = "",
+    ) -> dict[str, Any]:
+        """Shared task admission after the transport has established owner and routing."""
         request = dict(
             title=title,
             query=query,
@@ -931,78 +954,30 @@ class VideoSearchManager:
                        receipt=receipt_state(payload), elapsed_ms=round((time.monotonic() - started) * 1000))
         await self.channel.send_response(ws, req_id, ok=True, payload=payload)
 
-    async def handle_qwen_tool(self, ws, req_id, params, session_id):
+    async def handle_realtime_tool(self, ws, req_id, params, session_id):
         async def run():
             owner, scope = await self.scope(ws, params)
-            if not self.qwen_active():
+            if realtime_provider() not in {"qwen_omni", "doubao"}:
                 raise ValueError("Qwen Omni Realtime is not the active provider")
-            call = parse_qwen_omni_tool_call(params)
-            if call.name == "jiuwen_queue_manage":
-                instruction = str(params.get("question") or call.task).strip()
-                result = await self.manage_queue_call(owner, scope, call, instruction)
-                return {"tool_result": result, "call_id": call.call_id}
-            if call.name in {"jiuwen_delegate", "jiuwen_research"}:
-                question = str(params.get("question") or "").strip()
-                if question and not delegate_matches_input(question, call.task):
-                    return {
-                        "tool_result": {
-                            "state": "rejected", "applied": False, "retryable": True,
-                            "code": "TASK_INPUT_MISMATCH",
-                            "message": (
-                                "No task was created. The proposed task does not match the latest user utterance. "
-                                "Read that utterance again and call jiuwen_delegate with the user's actual goal. "
-                                "If the utterance is only a short answer, use the preceding conversation for context."
-                            ),
-                        },
-                        "call_id": call.call_id,
-                    }
-                from .video_search import _frame_media_item, MAX_FRAME_CHARS
-
-                frame = params.get("frame_data_url", "")
-                if frame and (
-                    len(frame) > MAX_FRAME_CHARS or _frame_media_item(frame) is None
-                ):
-                    raise ValueError("Invalid video frame")
-                task = await self.start(
-                    ws,
-                    question=params.get("question") or call.task,
-                    query=call.task,
-                    title=(call.arguments.get("title", "")
-                           if delegate_matches_input(question or call.task, call.arguments.get("title", ""))
-                           else ""),
-                    search_session_id=scope,
-                    frame_data_url=frame,
-                    tool_call_id=call.call_id,
-                    tool_name=call.name,
-                    turn_id=params.get("turn_id", ""),
-                    scheduling={
-                        k: call.arguments[k]
-                        for k in ("independent", "depends_on", "resources")
-                        if k in call.arguments
-                    },
-                )
-                return {"search_job": task, "call_id": call.call_id}
-            return {
-                "tool_result": await self.operate(
-                    owner, scope, call, ws=ws, user_instruction=params.get("question") or "",
-                ),
-                "call_id": call.call_id,
-            }
+            return await execute_qwen_rpc(self, ws, params, ToolExecutionContext(owner, scope))
 
         await self._respond(ws, req_id, run, trace={
-            "source": "qwen", "call_id": params.get("call_id"),
+            "source": "realtime", "call_id": params.get("call_id"),
             "name": params.get("name"), "search_session_id": params.get("search_session_id"),
             "arguments": str(params.get("arguments") or "")[:6000],
             "question": str(params.get("question") or "")[:1000],
         })
 
-    async def manage_queue_call(self, owner, scope, call, instruction, *, allow_answers=True, reply_language="match"):
+    # Compatibility entry point for existing gateway integrations.
+    handle_qwen_tool = handle_realtime_tool
+
+    async def manage_queue_call(self, owner, scope, call, instruction, *, reply_language="match", allow_answers=True):
         """Share deduplication and lifecycle for provider queue management calls."""
         from .cron_control import CronControl
         from .queue_manager import manage_queue
 
         key = (owner, scope, call.call_id)
-        signature = (call.task, instruction, allow_answers, reply_language)
+        signature = (call.task, instruction, reply_language, allow_answers)
         existing = self._queue_requests.get(key)
         if existing is not None and existing[0] != signature:
             raise ValueError("Queue command ID reused with different instructions")
@@ -1014,17 +989,23 @@ class VideoSearchManager:
                 del self._queue_requests[expired]
             task = asyncio.create_task(manage_queue(
                 self, owner, scope, call, instruction,
-                allow_answers=allow_answers, reply_language=reply_language,
+                reply_language=reply_language,
+                allow_answers=allow_answers,
                 cron=CronControl(owner),
             ))
             self._queue_requests[key] = (signature, task)
         return await asyncio.shield(self._queue_requests[key][1])
 
-    async def operate(self, owner, scope, call, *, ws=None, approvals_only=False, user_instruction=""):
+    async def cancel_queue_call(self, owner: str, scope: str, command_id: str) -> None:
+        """Cancel the exact shielded management worker without touching its target tasks."""
+        cached = self._queue_requests.get((owner, scope, command_id))
+        if cached is not None and not cached[1].done():
+            cached[1].cancel()
+            await asyncio.gather(cached[1], return_exceptions=True)
+
+    async def operate(self, owner, scope, call, *, ws=None, user_instruction=""):
         args = call.arguments
         if call.name == "jiuwen_form_answer":
-            if approvals_only:
-                raise ValueError("JoyAI voice form answers are disabled; complete the on-screen form")
             with self.service.store.transaction() as db:
                 tasks = self.service.store.rows(db, owner, scope)
                 replay, pending = [], []
@@ -1069,6 +1050,7 @@ class VideoSearchManager:
                     ),
                 }
         if call.name == "jiuwen_task_query":
+            await self.service.refresh(owner, scope)
             snapshot = self.snapshot(owner, scope)
             jobs = snapshot["jobs"]
             if args.get("job_id"):
@@ -1153,8 +1135,6 @@ class VideoSearchManager:
                     ws, owner, scope, args["interaction_id"], args["answers"]
                 )
             interaction = self.service.get(owner, scope, args["job_id"]).get("interaction")
-            if approvals_only and approval_cards(interaction) is None:
-                raise ValueError("JoyAI voice form answers are disabled; complete the on-screen form")
             try:
                 result = await self.service.answer(
                     owner,
@@ -1202,6 +1182,7 @@ class VideoSearchManager:
     async def handle_list(self, ws, req_id, params, session_id):
         async def run():
             owner, scope = await self.scope(ws, params)
+            await self.service.refresh(owner, scope)
             tasks, cursor = self.service.list(
                 owner, scope, offset=params.get("offset", 0)
             )
@@ -1229,9 +1210,19 @@ class VideoSearchManager:
             interaction = task.get("interaction") or {}
             if interaction.get("request_id") != params.get("request_id"):
                 raise ValueError("Confirmation is no longer pending")
+            answers = params.get("answers")
+            if interaction.get("source") in {"", "ask_user", "ask_user_interrupt"} and isinstance(answers, list):
+                # The native card sends UserAnswer DTOs; the task store uses answer.
+                # Keep identity/count/content validation in the existing service.
+                answers = [
+                    {**{k: v for k, v in a.items() if k not in {"custom_input", "card_id"}},
+                     "answer": a.get("custom_input", a.get("answer", ""))}
+                    if isinstance(a, dict) else a
+                    for a in answers
+                ]
             return await self.service.answer(
                 owner, scope, task["id"], str(req_id), interaction.get("id"),
-                answers=params.get("answers"), native_ui=True,
+                answers=answers, native_ui=True,
             )
 
         await self._respond(ws, req_id, run)
@@ -1287,8 +1278,6 @@ class VideoSearchManager:
         })
 
     async def close(self):
-        for session in list(self._chat_resumed):
-            self._finish_chat_answer(session, False)
         self._chat_cards.clear()
         pending = [entry[1] for entry in self._queue_requests.values()]
         for task in pending:

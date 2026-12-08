@@ -18,12 +18,11 @@ from jiuwenswarm.extensions.video_duplex.backend.tasks.interactions import (
 from jiuwenswarm.server.runtime.video_task.execution import bind_task_execution
 from jiuwenswarm.extensions.video_duplex.backend.task_adapter import AgentTaskExecutor
 from jiuwenswarm.extensions.video_duplex.backend.video_search import execute_core_agent
-from jiuwenswarm.extensions.video_duplex.backend.qwen_omni_tools import (
+from jiuwenswarm.extensions.video_duplex.backend.realtime_tools import (
     parse_qwen_omni_tool_call,
 )
 
 from jiuwenswarm.extensions.video_duplex.backend import video_search
-
 
 
 def token(service, task):
@@ -713,7 +712,7 @@ async def test_cancel_accepted_answer_before_dispatch_does_not_resume(system):
     assert len(executor.calls) == 2
 
 
-async def test_restart_expires_questions_without_replaying_answers(system):
+async def test_restart_retains_questions_until_native_state_is_known(system):
     service, executor = system
     task = submit(service, "restart")
     await until(lambda: service.store.read(task["id"])["output_closed"])
@@ -722,7 +721,7 @@ async def test_restart_expires_questions_without_replaying_answers(system):
     try:
         current = restarted.get("user", "voice", task["id"])
         assert current["status"] == "unknown"
-        assert current["interaction"]["state"] == "expired"
+        assert current["interaction"]["state"] == "pending"
         with pytest.raises(ValueError):
             await restarted.answer(
                 "user",
@@ -844,9 +843,7 @@ async def test_confirmed_native_cancellation_closes_stuck_output_observer(tmp_pa
 SCOPE = "task-duplex:chat"
 
 
-
 OPTIONS = [{"label": "允许", "value": "allow_once"}, {"label": "拒绝", "value": "reject"}]
-
 
 
 class CoreSession:
@@ -876,7 +873,6 @@ class CoreSession:
             picked = task["interaction"]["answers"][0]["selected_options"]
             return {"answer": "deleted" if picked == ["允许"] else "kept"}
         return {"answer": "done " + task["instruction"]}
-
 
 
 @pytest.mark.parametrize("spoken", ["允许", "拒绝"])
@@ -936,7 +932,6 @@ def submit_approval(service, key, text):
     return service.submit("alice", SCOPE, key, text, {"independent": True, "resources": []})
 
 
-
 @pytest.fixture
 async def approval_system(tmp_path):
     store = TaskStore(tmp_path / "tasks.sqlite")
@@ -944,7 +939,6 @@ async def approval_system(tmp_path):
     service = TaskService(store, core)
     yield service, core, store
     await service.close()
-
 
 
 @pytest.mark.parametrize("spoken, outcome", [("允许", "deleted"), ("拒绝", "kept")])
@@ -976,7 +970,10 @@ async def test_voice_answer_on_managed_card_then_queued_task_runs(approval_syste
     assert len(core.runs) == 3, "repeated and stale answers must not execute again"
 
 
-async def test_typed_card_holds_voice_task_until_turn_ends(approval_system):
+@pytest.mark.parametrize("notification", [True, False, "unavailable"])
+async def test_typed_card_holds_voice_task_until_turn_ends(approval_system, monkeypatch, notification):
+    from jiuwenswarm.extensions.video_duplex.backend.tasks import service as module
+
     service, core, store = approval_system
     service.start()
     core.card_live = True  # A typed chat turn left a card on screen.
@@ -984,16 +981,30 @@ async def test_typed_card_holds_voice_task_until_turn_ends(approval_system):
     await until(lambda: core.probes >= 1)
     await asyncio.sleep(0.05)
     assert store.read(task["id"])["status"] == "queued"
-    assert core.probes == 1, "a held task is not re-probed until the card settles"
+    assert core.probes == 1, "waiting cards do not introduce periodic polling"
     tasks, _ = service.snapshot("alice", SCOPE)
     assert tasks[0]["wait_reason"] == "pending_interrupt"
 
     # The user clicks on screen: the resumed typed turn ends.
     core.card_live = False
-    service.interrupt_settled("chat")
+    if notification == "unavailable":
+        original = core.pending_interrupt
+
+        async def disconnected(task):
+            raise ConnectionError("probe unavailable")
+
+        monkeypatch.setattr(core, "pending_interrupt", disconnected)
+        await service.refresh("alice", SCOPE)
+        await asyncio.sleep(0.06)
+        assert not core.runs, "a query failure cannot release a card blocker"
+        monkeypatch.setattr(core, "pending_interrupt", original)
+        await service.refresh("alice", SCOPE)
+    elif notification:
+        service.interrupt_settled("chat")
+    else:
+        await service.refresh("alice", SCOPE)
     await until(lambda: store.read(task["id"])["status"] == "completed")
     assert core.runs == [("打开微信", False)]
-
 
 
 class FakeChannel:
@@ -1020,17 +1031,17 @@ class FakeChannel:
 
 def manager_for(service, core, channel, monkeypatch):
     manager = video_search.VideoSearchManager(
-        channel, None, log_event=lambda _: None, qwen_active=lambda: True,
+        channel, None, log_event=lambda _: None,
         authorize=lambda ws, scope: ("alice", scope),
     )
     monkeypatch.setattr(manager, "_service", service, raising=False)
 
     async def query(client, method, params, session, owner):
         assert session == "chat" and owner == "alice"
-        return {"pending": core.card_live}
+        return {"pending": core.card_live, "card_binding": {"execution_id": "typed"},
+                "card_state": "applied" if channel.dispatched and channel.resumes else "pending"}
 
     return manager, query
-
 
 
 @pytest.mark.parametrize("spoken", ["允许", "拒绝"])
@@ -1061,19 +1072,10 @@ async def test_voice_answers_typed_card_through_click_path(approval_system, monk
 
     answer = SimpleNamespace(name="jiuwen_task_answer", call_id="a", arguments={
         "job_id": "", "interaction_id": "typed-approval", "answers": ["可以吧"]})
-    rejected = await manager.operate("alice", SCOPE, answer, ws=ws)
-    assert rejected["state"] == "rejected" and not channel.dispatched
-
-    answer.arguments["answers"] = [spoken]
-    accepted = await manager.operate("alice", SCOPE, answer, ws=ws)
-    assert accepted["state"] == "accepted"
-    method, params = channel.dispatched[-1]
-    assert method == "chat.send" and params["session_id"] == "chat" and params["query"] == ""
-    assert params["request_id"] == "typed-approval" and params["source"] == "confirm_interrupt"
-    assert params["answers"] == [{"custom_input": "", "question": "允许执行 rm？",
-                                  "selected_options": [spoken], "card_id": "card-9"}]
-    assert ("video.search.confirmation_closed", {"session_id": "chat", "request_id": "typed-approval"}) \
-        in channel.events, "the on-screen card closes"
+    deferred = await manager.operate("alice", SCOPE, answer, ws=ws)
+    assert deferred["state"] == "client_required"
+    assert deferred["interaction_answer"]["interaction_id"] == "typed-approval"
+    assert not channel.dispatched, "the browser's original question controller owns submission"
     assert store.read(task["id"])["status"] == "queued"
 
     # The resumed typed turn runs, then ends: the queued voice task dispatches.
@@ -1081,21 +1083,6 @@ async def test_voice_answers_typed_card_through_click_path(approval_system, monk
     channel.push("chat.processing_status", {"is_processing": False})
     await until(lambda: store.read(task["id"])["status"] == "completed")
     assert (await manager.chat_card("alice", SCOPE)) is None
-
-
-async def test_joyai_may_answer_approval_cards_but_not_information_forms(approval_system, monkeypatch):
-    service, core, store = approval_system
-    manager = object.__new__(video_search.VideoSearchManager)
-    monkeypatch.setattr(manager, "_service", service, raising=False)
-    service.start()
-    task = submit_approval(service, "trip", "规划行程")
-    service.store.update(task["id"], lambda t: t.update(status="waiting_user", interaction={
-        "id": "question-a", "request_id": "q", "state": "pending", "source": "ask_user_interrupt",
-        "questions": [{"question": "预算是多少？"}]}))
-    call = SimpleNamespace(name="jiuwen_task_answer", call_id="a", arguments={
-        "job_id": task["id"], "interaction_id": "question-a", "answers": ["5000"]})
-    with pytest.raises(ValueError, match="JoyAI voice form answers are disabled"):
-        await manager.operate("alice", SCOPE, call, approvals_only=True)
 
 
 async def test_compact_form_answer_binds_only_unique_scoped_information_card(system, monkeypatch):
@@ -1143,6 +1130,4 @@ async def test_compact_form_answer_refuses_ambiguous_and_permission_cards(monkey
     rows[:] = [{**task, "interaction": {**task["interaction"], "source": "permission_interrupt"}}]
     with pytest.raises(ValueError, match="pending information form"):
         await manager.operate("user", "voice", call)
-    with pytest.raises(ValueError, match="JoyAI voice form answers are disabled"):
-        await manager.operate("user", "voice", call, approvals_only=True)
     answer.assert_not_awaited()

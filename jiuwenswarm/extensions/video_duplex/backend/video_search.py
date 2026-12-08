@@ -9,10 +9,10 @@ import time
 from typing import Any, Awaitable, Callable
 import uuid
 
-from jiuwenswarm.extensions.video_duplex.backend.video_files import normalize_file_items
+from jiuwenswarm.server.runtime.video_task.files import normalize_file_items
 from jiuwenswarm.common.utils import mask_sensitive
 
-from .core_receipts import (
+from jiuwenswarm.server.runtime.session.core_receipts import (
     MAX_REALTIME_BRIEF_CHARS, core_agent_brief_protocol, full_answer_language_rule, present_core_agent_result,
 )
 from .tasks.prompts import build_execution_prompt
@@ -30,10 +30,6 @@ MAX_FRAME_CHARS = 4_000_000
 MAX_DELEGATION_CONTEXT_ITEMS = 6
 MAX_DELEGATION_CONTEXT_CHARS = 8_000
 MAX_DELEGATION_RESULT_CHARS = 2_400
-
-
-def _normalized_task(value: str) -> str:
-    return re.sub(r"\s+", " ", value).strip().casefold()
 
 
 def _delegation_context_text(items: list[dict[str, Any]]) -> str:
@@ -322,8 +318,8 @@ async def execute_core_agent(
     model_auth: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one delegated video task through the standard, full Core Agent API."""
-    from jiuwenswarm.common.e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
-    from jiuwenswarm.common.e2a.gateway_normalize import e2a_from_agent_fields
+    from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
+    from jiuwenswarm.common.e2a.request_wire import e2a_from_agent_fields
     from jiuwenswarm.common.schema.message import ReqMethod
 
     client = (
@@ -442,7 +438,9 @@ async def execute_core_agent(
                                        detail="\n".join(q["question"] for q in pending_interaction["questions"])))
             continue
         if event_type == "chat.error":
-            raise RuntimeError(
+            from jiuwenswarm.extensions.video_duplex.backend.tasks.errors import CoreExecutionError
+
+            raise CoreExecutionError(
                 str(
                     payload.get("error")
                     or payload.get("content")

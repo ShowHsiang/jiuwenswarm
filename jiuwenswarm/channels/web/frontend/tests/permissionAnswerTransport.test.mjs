@@ -48,10 +48,10 @@ const { ToastStack } = await import('../node_modules/.cache/permission-answer-tr
 const { toast } = await import('../node_modules/.cache/permission-answer-transport/components/ui/Toast/toastStore.js');
 const { ToolCallDisplay } = await import('../node_modules/.cache/permission-answer-transport/components/ChatPanel/ToolCallDisplay.js');
 const { ToolGroupDisplay } = await import('../node_modules/.cache/permission-answer-transport/components/ChatPanel/ToolGroupDisplay.js');
-const { useChatStore, useSessionStore } = await import('../node_modules/.cache/permission-answer-transport/stores/index.js');
+const { useChatStore, useSessionStore, usePlanStore } = await import('../node_modules/.cache/permission-answer-transport/stores/index.js');
 const { default: i18n } = await import('../node_modules/.cache/permission-answer-transport/i18n/index.js');
 const { webClient } = await import('../node_modules/.cache/permission-answer-transport/services/webClient.js');
-const { evaluatePlanToggle } = await import('../node_modules/.cache/permission-answer-transport/features/planMode/planModeGate.js');
+const { evaluatePlanToggle, resolveRestoredPlanActive, enforceSwarmflowPlanPrecedence } = await import('../node_modules/.cache/permission-answer-transport/features/planMode/planModeGate.js');
 const sessionId = 'permission-transport';
 
 test('only enterprise cards display literal matched rules in both languages', async () => {
@@ -123,6 +123,164 @@ const prompt = () => document.querySelector('[data-testid="interaction-slot-auth
 const deliver = async (socket, value) => act(async () => socket.receive({ type: 'event', event: 'chat.ask_user_question', payload: value }));
 const respond = async (socket, request, ok = true) => act(async () => socket.receive({ type: 'res', id: request.id, ok, payload: { accepted: ok } }));
 const runtimeAck = async (socket, id) => act(async () => socket.receive({ type: 'event', event: 'runtime.accepted', payload: { request_id: id, accepted: true } }));
+
+for (const [mode, code] of [
+  ['agent', 'permission_card_expired'],
+  ['team', 'permission_card_expired'],
+  ['team', 'team_permission_card_not_found'],
+]) {
+  test(`a stale ${mode} permission click with ${code} retires only the submitted card`, async () => mounted(async ({ socket, observed }) => {
+    useSessionStore.getState().setMode(sessionId, mode);
+    const stale = 'previously-answered';
+    const next = 'still-pending';
+    for (const id of [stale, next]) {
+      await deliver(socket, { ...payload([question({ card_id: id })]), request_id: id });
+    }
+    const runtime = () => useChatStore.getState().getRuntime(sessionId);
+    const cardIds = () => runtime().pendingQuestions.map(item => item.request_id);
+    const staleError = (rpcId) => act(async () => socket.receive({ type: 'event', event: 'chat.error', payload: {
+      session_id: sessionId, request_id: rpcId, code,
+      error: code, output_suppressed: true, team_permission_answer_failed: true,
+    } }));
+    const click = async () => {
+      await act(async () => document.querySelector('[data-variant="allow-once"]').click());
+      return socket.requests.at(-1);
+    };
+    await staleError('other-page-rpc');
+    assert.deepEqual(cardIds(), [stale, next]);
+    const submitted = await click();
+    await staleError(submitted.id);
+    assert.deepEqual(cardIds(), [next]);
+    assert.deepEqual(observed.results, [false]);
+    assert.deepEqual(observed.errors, []);
+    assert.equal(runtime().messages.some(item => item.content.includes(code)), false);
+
+    // An ordinary delivery failure keeps the next card actionable.
+    const failed = await click();
+    await act(async () => socket.receive({ type: 'event', event: 'chat.error', payload: {
+      session_id: sessionId, request_id: failed.id, code: 'team_permission_delivery_failed', error: 'Delivery failed',
+    } }));
+    assert.deepEqual(cardIds(), [next]);
+    assert.deepEqual(observed.results, [false, false]);
+    assert.ok(observed.errors.includes('Delivery failed'));
+    const valid = await click();
+    await runtimeAck(socket, valid.id);
+    assert.deepEqual(cardIds(), []);
+    assert.deepEqual(observed.results, [false, false, true]);
+  }));
+}
+
+async function expireCardWhileProcessing(socket) {
+  const cardId = 'old-turn-card';
+  await act(async () => useChatStore.getState().setProcessing(sessionId, true));
+  await deliver(socket, { ...payload([question({ card_id: cardId })]), request_id: cardId });
+  await act(async () => document.querySelector('[data-variant="allow-once"]').click());
+  const answer = socket.requests.at(-1);
+  await act(async () => socket.receive({ type: 'event', event: 'chat.error', payload: {
+    session_id: sessionId, request_id: answer.id, code: 'permission_card_expired',
+    error: 'permission_card_expired', output_suppressed: true,
+  } }));
+  const metadata = socket.requests.at(-1);
+  assert.equal(metadata.method, 'session.get_metadata');
+  assert.equal(metadata.params.runtime_resume, undefined);
+  assert.equal(prompt(), null);
+  assert.equal(useChatStore.getState().getRuntime(sessionId).foregroundIsProcessing, true);
+  return metadata;
+}
+
+for (const [scenario, snapshot, newTurn, remainsBusy] of [
+  ['idle Worker', { is_processing: false }, false, false],
+  ['active Worker', { is_processing: true, worker_instance: 'active' }, false, true],
+  ['pending recovery', { recovery_pending: true, is_processing: false }, false, true],
+  ['newer turn', { is_processing: false }, true, true],
+]) {
+  test(`expired single-agent card reconciles processing for ${scenario}`, async () => mounted(async ({ socket, observed }) => {
+    const metadata = await expireCardWhileProcessing(socket);
+    if (newTurn) {
+      await act(async () => useChatStore.getState().setProcessing(sessionId, true, { newTurn: true }));
+    }
+    await act(async () => socket.receive({
+      type: 'res', id: metadata.id, ok: true, payload: { runtime: snapshot },
+    }));
+    assert.equal(socket.requests.at(-1), metadata);
+    assert.equal(useChatStore.getState().getRuntime(sessionId).foregroundIsProcessing, remainsBusy);
+    assert.deepEqual(observed.errors, []);
+  }));
+}
+
+for (const [scenario, snapshot, newTurn, secondError] of [
+  ['idle Worker', { is_processing: false }, false, false],
+  ['active Worker', { is_processing: true }, false, false],
+  ['pending recovery', { is_processing: false, recovery_pending: true }, false, false],
+  ['newer turn', { is_processing: false }, true, false],
+  ['another timeout', undefined, false, true],
+]) {
+  test(`a timed-out expired-card status check retries once for ${scenario}`, async () => mounted(async ({ socket, observed }) => {
+    const first = await expireCardWhileProcessing(socket);
+    const count = socket.requests.length;
+    await act(async () => socket.receive({
+      type: 'res', id: first.id, ok: false, code: 'REQUEST_TIMEOUT', error: 'Timed out',
+    }));
+    assert.equal(socket.requests.length, count + 1);
+    const retry = socket.requests.at(-1);
+    assert.notEqual(retry.id, first.id);
+    assert.equal(retry.method, first.method);
+    assert.deepEqual(retry.params, first.params);
+
+    // A timed-out response must not settle the turn while the retry is pending.
+    await act(async () => socket.receive({
+      type: 'res', id: first.id, ok: true, payload: { runtime: { is_processing: false } },
+    }));
+    const runtime = () => useChatStore.getState().getRuntime(sessionId);
+    assert.equal(runtime().foregroundIsProcessing, true);
+    if (newTurn) {
+      await act(async () => useChatStore.getState().setProcessing(sessionId, true, { newTurn: true }));
+    }
+    await act(async () => socket.receive(secondError
+      ? { type: 'res', id: retry.id, ok: false, code: 'REQUEST_TIMEOUT', error: 'Timed out' }
+      : { type: 'res', id: retry.id, ok: true, payload: { runtime: snapshot } }));
+    assert.equal(socket.requests.length, count + 1);
+    assert.equal(runtime().foregroundIsProcessing, scenario !== 'idle Worker');
+    assert.equal(prompt(), null);
+    assert.deepEqual(observed.results, [false]);
+    assert.deepEqual(observed.errors, []);
+  }));
+}
+
+for (const [scenario, code, newTurn] of [
+  ['a permanent error', 'PERMISSION_DENIED', false],
+  ['a timeout after the turn changed', 'REQUEST_TIMEOUT', true],
+]) {
+  test(`an expired-card status check does not retry after ${scenario}`, async () => mounted(async ({ socket, observed }) => {
+    const metadata = await expireCardWhileProcessing(socket);
+    const count = socket.requests.length;
+    if (newTurn) {
+      await act(async () => useChatStore.getState().setProcessing(sessionId, true, { newTurn: true }));
+    }
+    await act(async () => socket.receive({ type: 'res', id: metadata.id, ok: false, code, error: scenario }));
+    assert.equal(socket.requests.length, count);
+    assert.equal(useChatStore.getState().getRuntime(sessionId).foregroundIsProcessing, true);
+    assert.deepEqual(observed.errors, []);
+  }));
+}
+
+test('an expiration receipt keeps a newer interrupt using the same card alias', async () => mounted(async ({ socket, observed }) => {
+  const card = { ...payload([question({ card_id: 'same-card' })]), request_id: 'same-card' };
+  await deliver(socket, { ...card, interrupt_id: 'old-interrupt' });
+  await act(async () => document.querySelector('[data-variant="allow-once"]').click());
+  const submitted = socket.requests.at(-1);
+  await act(async () => useChatStore.getState().enqueuePendingQuestion(sessionId, {
+    ...card, interruptId: 'replacement-interrupt',
+  }));
+  await act(async () => socket.receive({ type: 'event', event: 'chat.error', payload: {
+    session_id: sessionId, request_id: submitted.id, code: 'permission_card_expired',
+    error: 'permission_card_expired', output_suppressed: true,
+  } }));
+  const pending = useChatStore.getState().getRuntime(sessionId).pendingQuestions;
+  assert.deepEqual(pending.map(item => item.interruptId), ['replacement-interrupt']);
+  assert.deepEqual(observed.results, [false]);
+  assert.deepEqual(observed.errors, []);
+}));
 
 for (const callId of ['call_A', 'c'.repeat(129), 'c'.repeat(512)]) {
   test(`equal call identity (${callId.length}) preserves submission and exact ACK matching`, async () => mounted(async ({ socket, observed }) => {
@@ -523,3 +681,121 @@ for (const receipt of [
     });
   });
 }
+
+// ── #6361：集群会话建队后计划开关只读 ──────────────────────────────────────
+// 集群的计划能力由建队时的 mode 决定（config_specs.py 按 is_team_plan_mode 挂
+// leader 的 plan rails），且运行期 plan 状态同步显式跳过集群（plan.py 的
+// `if resolved.is_team: return`）。建队后拨动开关改不了队伍行为，只会绕过动态
+// 工作流的会话冻结锁，故建队后双向只读；单 agent 的 plan rails 常挂、每轮同步，
+// 行为不变。
+const teamLockSession = 'plan-gate-team-lock';
+const setupPlanSession = ({ sessionId: sid, mode, messageCount }) => {
+  const store = useSessionStore.getState();
+  store.ensureRuntime(sid);
+  store.setMode(sid, mode);
+  store.setSessions([{ session_id: sid, title: sid, message_count: messageCount }]);
+  useChatStore.getState().ensureRuntime(sid);
+};
+const cleanupPlanSession = (sid) => {
+  useSessionStore.getState().setSessions([]);
+  useSessionStore.getState().removeRuntime(sid);
+  useChatStore.getState().removeRuntime(sid);
+};
+const planReasons = (sid) => [true, false].map((next) => evaluatePlanToggle(sid, next));
+
+test('#6361 built team locks the plan toggle in both directions', () => {
+  try {
+    setupPlanSession({ sessionId: teamLockSession, mode: 'team', messageCount: 2 });
+    for (const decision of planReasons(teamLockSession)) {
+      assert.equal(decision.ok, false);
+      assert.equal(decision.reason, 'plan.toolbarUnavailableTeamLocked');
+    }
+  } finally {
+    cleanupPlanSession(teamLockSession);
+  }
+});
+
+test('#6361 loaded messages alone also lock a team session', () => {
+  try {
+    setupPlanSession({ sessionId: teamLockSession, mode: 'team', messageCount: 0 });
+    for (const decision of planReasons(teamLockSession)) assert.equal(decision.ok, true);
+    useChatStore.getState().addMessage(teamLockSession, { id: 'm1', role: 'user', content: 'hi' });
+    for (const decision of planReasons(teamLockSession)) {
+      assert.equal(decision.reason, 'plan.toolbarUnavailableTeamLocked');
+    }
+  } finally {
+    cleanupPlanSession(teamLockSession);
+  }
+});
+
+test('#6361 new-conversation team draft stays switchable', () => {
+  try {
+    setupPlanSession({ sessionId: 'new', mode: 'team', messageCount: 3 });
+    for (const decision of planReasons('new')) assert.equal(decision.ok, true);
+  } finally {
+    cleanupPlanSession('new');
+  }
+});
+
+test('#6361 single-agent sessions keep toggling plan across rounds', () => {
+  try {
+    setupPlanSession({ sessionId: teamLockSession, mode: 'agent', messageCount: 9 });
+    for (const decision of planReasons(teamLockSession)) assert.equal(decision.ok, true);
+  } finally {
+    cleanupPlanSession(teamLockSession);
+  }
+});
+
+test('#6361 the team lock outranks busy so the hint never promises a later retry', () => {
+  try {
+    setupPlanSession({ sessionId: teamLockSession, mode: 'team', messageCount: 2 });
+    useChatStore.getState().setProcessing(teamLockSession, true);
+    for (const decision of planReasons(teamLockSession)) {
+      assert.equal(decision.ok, false);
+      assert.equal(decision.reason, 'plan.toolbarUnavailableTeamLocked');
+    }
+  } finally {
+    cleanupPlanSession(teamLockSession);
+  }
+});
+
+test('#6361 busy still owns the hint on sessions the team lock does not cover', () => {
+  try {
+    setupPlanSession({ sessionId: teamLockSession, mode: 'agent', messageCount: 2 });
+    useChatStore.getState().setProcessing(teamLockSession, true);
+    assert.equal(evaluatePlanToggle(teamLockSession, true).reason, 'plan.toolbarUnavailableProcessing');
+    assert.equal(evaluatePlanToggle(teamLockSession, false).reason, 'plan.closeTagDisabled');
+  } finally {
+    cleanupPlanSession(teamLockSession);
+  }
+});
+
+test('#6361 restored plan toggle yields to swarmflow', () => {
+  // 恢复链路是 session.plan_status 的 in_plan；动态工作流是建队时冻结并落盘的
+  // 会话级配置，两者都声明时以它为准，修复前误开过计划的脏会话因此不再两个开关同亮。
+  assert.equal(resolveRestoredPlanActive(true, false), true);
+  assert.equal(resolveRestoredPlanActive(true, true), false);
+  assert.equal(resolveRestoredPlanActive(false, false), false);
+  assert.equal(resolveRestoredPlanActive(undefined, false), false);
+});
+
+test('#6361 enabling swarmflow on restore extinguishes an already-lit plan tag', () => {
+  // handleRestoreSession 先按 metadata.mode 点亮计划标签，swarmflow 配置要等
+  // loadSessionMetadata 回来才 hydrate——所以「不点亮」的守卫管不了这条链路，
+  // 必须在 swarmflow 置真的那一刻把计划灭掉，顺序才不影响结论。
+  try {
+    setupPlanSession({ sessionId: teamLockSession, mode: 'team', messageCount: 2 });
+    usePlanStore.getState().setActive(teamLockSession, true);
+    assert.equal(usePlanStore.getState().isActive(teamLockSession), true);
+
+    assert.equal(enforceSwarmflowPlanPrecedence(teamLockSession), false, '未开动态工作流时不插手');
+    assert.equal(usePlanStore.getState().isActive(teamLockSession), true);
+
+    useSessionStore.getState().setSwarmflowActive(teamLockSession, true);
+    assert.equal(enforceSwarmflowPlanPrecedence(teamLockSession), true);
+    assert.equal(usePlanStore.getState().isActive(teamLockSession), false, '动态工作流开 → 计划必须灭');
+  } finally {
+    usePlanStore.getState().removeRuntime(teamLockSession);
+    cleanupPlanSession(teamLockSession);
+  }
+});

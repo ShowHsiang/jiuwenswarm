@@ -26,7 +26,8 @@ from agent_gateway.auth import session_store as store_mod
 from agent_gateway.auth.account_kit import Credential, LoginOutcome, OAuthError
 from agent_gateway.auth.service import AuthService
 import logging
-from e2a.message import ReqMethod as ProtocolReqMethod
+from jiuwenswarm.common.e2a.agent_compat import e2a_to_agent_request
+from jiuwenswarm.common.e2a.request_wire import e2a_from_agent_fields
 from jiuwenswarm.common.schema.message import ReqMethod
 from jiuwenswarm.common import filesystem_paths
 import json
@@ -228,10 +229,11 @@ def test_a_test_without_caplog_leaves_propagation_alone():
     "CHAT_SEND", "A4P_CONFIG_GET", "A4P_CONFIG_UPDATE", "WORKSPACE_TREE",
     "FILE_READ_UPLOAD_CHUNK", "SKILLS_ENTERPRISE_INSTALL",
 ])
-def test_rpc_members_share_identity_across_protocol_consumers(name):
+def test_rpc_members_restore_local_identity_across_protocol_consumers(name):
     local = getattr(ReqMethod, name)
-    assert ReqMethod is ProtocolReqMethod
-    assert ProtocolReqMethod(local.value) is local
+    envelope = e2a_from_agent_fields(request_id="enterprise-method", req_method=local)
+    assert envelope.to_dict()["method"] == local.value
+    assert e2a_to_agent_request(envelope).req_method is local
 
 @pytest.mark.asyncio
 async def test_application_plugin_awaits_host_attachment_persistence():
@@ -424,6 +426,18 @@ def test_asr_saved_config_overrides_stale_process_environment(monkeypatch, tmp_p
     payload = config_service.get_panel()
     assert {key: payload[key] for key in saved} == saved
 
+
+def test_ptc_switch_is_exposed_to_front_panel(monkeypatch, tmp_path):
+    """The packaged front config must expose the PTC feature switch."""
+    monkeypatch.setenv("JIUWENSWARM_PTC_ENABLED", "true")
+    monkeypatch.setattr(config_service, "get_env_file", lambda: tmp_path / ".env")
+    monkeypatch.setattr(config_service, "_read_raw_config", lambda: {})
+
+    payload = config_service.get_panel()
+
+    assert payload["ptc_enabled"] == "true"
+    assert payload["ptc_requires_full_access"] == "true"
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_asr_key_is_decrypted_at_config_owner(monkeypatch, tmp_path, fails):
     from jiuwenswarm.common.security import base_crypto
@@ -528,3 +542,20 @@ def test_format_ws_exception_diagnostics_includes_close_fields():
     assert "rcvd=None" in text
     assert "sent=None" in text
 
+
+
+# --- swarmflow gate overlay lives in the server layer (gateway_adapter) ---
+# R1 零本仓引用不变量禁止 common 层 import enterprise，产键逻辑已迁到
+# server/runtime/gateway_adapter/config_adapter.overlay_swarmflow_gate
+# （用例见 tests/unit_tests/agentserver/test_config_panel_reads.py）。
+# 这里只锁：common handler 自身不产键，响应叠加是 server 层的职责。
+
+
+@pytest.mark.asyncio
+async def test_config_get_common_handler_does_not_emit_swarmflow_gate(panel_config, monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    channel = SimpleNamespace(send_response=AsyncMock())
+    await handlers.config_get_handler(channel, None, "gate-read", {}, None)
+    payload = channel.send_response.call_args.kwargs["payload"]
+    assert "swarmflow_allowed" not in payload
+    assert "swarmflow_default_enabled" not in payload

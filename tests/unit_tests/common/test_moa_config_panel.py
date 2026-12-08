@@ -278,6 +278,7 @@ async def test_write_failures_are_reported_without_secret(panel_config, fields, 
 def test_moa_fields_do_not_add_execution_reload_scopes():
     assert handlers.ConfigChangeSet({}, ["moa_verifier_interval"], force=True).reload_scopes == {"web_ui"}
     assert handlers.ConfigChangeSet({}, ["moa_verifier_interval", "rsi_enabled"]).reload_scopes == {"agent_runtime", "web_ui"}
+    assert handlers.ConfigChangeSet({}, ["rea_enabled"]).reload_scopes == {"web_ui"}
 
 
 @pytest.mark.asyncio
@@ -303,7 +304,7 @@ async def test_agentserver_config_adapter_uses_same_moa_persistence(panel_config
 
 
 def test_transport_log_formatter_redacts_jev_secret():
-    from agent_gateway.routing.agent_client import _to_json
+    from agent_gateway.southbound.data.websocket import _to_json
 
     payload = {"params": {"config": {"moa_jev_api_key": "test-write-only-secret"}}}
     formatted = _to_json(payload)
@@ -328,3 +329,21 @@ async def test_a2ui_panel_without_registered_provider(panel_config, monkeypatch)
     await handlers.config_get_handler(channel, None, "get", {}, None)
     assert channel.send_response.call_args.kwargs["ok"] is True
     assert channel.send_response.call_args.kwargs["payload"]["a2ui_enabled"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_team_delivery_switch_round_trip_and_team_reload(panel_config):
+    channel = SimpleNamespace(send_response=AsyncMock())
+    reload = AsyncMock()
+    await handlers.config_get_handler(channel, None, "get", {}, None)
+    assert channel.send_response.call_args.kwargs["payload"]["team_message_delivery_enabled"] == "false"
+    for enabled in ("true", "false"):
+        await handlers.config_save_all_handler(channel, None, "save", {
+            "config": {"team_message_delivery_enabled": enabled},
+        }, None, on_config_saved=reload)
+        assert channel.send_response.call_args.kwargs["ok"] is True
+        raw = yaml.safe_load(panel_config.read_text(encoding="utf-8"))
+        assert raw["experimental"]["team_message_delivery_enabled"] is (enabled == "true")
+        await handlers.config_get_handler(channel, None, "get", {}, None)
+        assert channel.send_response.call_args.kwargs["payload"]["team_message_delivery_enabled"] == enabled
+    assert reload.await_count == 2

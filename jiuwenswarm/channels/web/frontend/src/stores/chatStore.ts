@@ -1,3 +1,4 @@
+import { withArtifactReferences } from '../features/humanMemberDeliveries';
 /**
  * 聊天状态管理（多 session 版本）
  *
@@ -29,7 +30,12 @@ import {
   MediaItem,
 } from '../types';
 import { useTodoStore } from './todoStore';
-import { findActiveTeamLeaderMessage } from '../features/teamLeaderMessages';
+import {
+  findActiveTeamLeaderMessage,
+  isTeamLeaderSegment,
+  reconcileTeamLeaderHistoryMessage,
+  retainLiveTeamLeaderSegments,
+} from '../features/teamLeaderMessages';
 import {
   mergeReviewerProgress,
   mergeToolResultProgress,
@@ -45,6 +51,7 @@ import {
   dropAnsweredAskUserQuestions,
   enqueuePendingQuestions,
   isAnsweredAskUserQuestion,
+  isQuestionAnswered,
   markQuestionsAnswered as markQueuedQuestionsAnswered,
 } from './pendingQuestionQueue';
 
@@ -62,11 +69,7 @@ function omitLiveQuestionHistory(
   const filtered = messages.filter((message) => {
     const question = message.unansweredQuestion;
     if (!question) return true;
-    return !pendingIds.has(question.requestId) && !isAnsweredAskUserQuestion(sessionId, {
-      request_id: question.requestId,
-      source: question.source,
-      questions: [],
-    });
+    return !pendingIds.has(question.requestId) && !isQuestionAnswered(sessionId, question.requestId);
   });
   return filtered.length === messages.length ? messages : filtered;
 }
@@ -216,6 +219,8 @@ export interface ChatRuntime {
   isProcessing: boolean;
   foregroundIsProcessing: boolean;
   turnRevision: number;
+  /** Counts non-replayed idle updates, including those arriving after a segment final. */
+  processingEndRevision: number;
   organizationIsProcessing: boolean;
   activeExecutionId: string | null;
   executionError: string | null;
@@ -229,9 +234,18 @@ export interface ChatRuntime {
   pausedTask: string | null;
   interruptResult: InterruptResultPayload | null;
   switchingMode: boolean;
+  /**
+   * An in-place `mode.set` for this Session is waiting for its outcome. Prompts
+   * wait in `taskQueue` and nothing leaves the queue until it settles, so a
+   * prompt cannot reach the server before the switch the user made first.
+   * Only the commit that set it clears it; runtime resets keep it.
+   */
+  modeSwitchPending: boolean;
   isNewSession: boolean;
   currentStreamContent: string;
   currentStreamId: string | null;
+  /** Latest complete public final, before message-segment deduplication. */
+  lastFinalReply: { content: string; userMessageId: string | null; requestId?: string } | null;
   outputPhaseId?: string;
   /** 本轮是否已按工具边界分段（chat.final 去重）。 */
   assistantStreamSplit: boolean;
@@ -281,10 +295,11 @@ export interface ChatRuntime {
   /** interruptResult 自动清除定时器，按 session 隔离 */
   interruptResultClearTimer: ReturnType<typeof setTimeout> | null;
   /**
-   * Epoch of the last successful pause/cancel ack that settled this turn.
-   * While set, a lagging runtime-snapshot (session.get_metadata) or a synthetic
-   * resume processing event must not relight foreground processing; the next
-   * real processing_status(true) frame or a new user send clears it.
+   * Epoch of the last authoritative settlement (pause/cancel, lifecycle stop,
+   * Goal stream terminal, or completed live round) for this turn. While set,
+   * a lagging runtime snapshot or synthetic recovery event must not relight foreground
+   * processing; the next real processing_status(true), Goal command, or user
+   * send clears it.
    */
   interruptSettledEpoch: number | null;
 }
@@ -295,6 +310,7 @@ function createEmptyRuntime(): ChatRuntime {
     isProcessing: false,
     foregroundIsProcessing: false,
     turnRevision: 0,
+    processingEndRevision: 0,
     organizationIsProcessing: false,
     activeExecutionId: null,
     executionError: null,
@@ -308,9 +324,11 @@ function createEmptyRuntime(): ChatRuntime {
     interruptResult: null,
     interruptSettledEpoch: null,
     switchingMode: false,
+    modeSwitchPending: false,
     isNewSession: false,
     currentStreamContent: '',
     currentStreamId: null,
+    lastFinalReply: null,
     assistantStreamSplit: false,
     reasoningSegments: [],
     reasoningInputBoundaryPending: false,
@@ -353,7 +371,8 @@ function assignMessageRenderKeys(
 ): { messages: Message[]; messageRenderKeySeq: number } {
   let messageRenderKeySeq = runtime.messageRenderKeySeq;
   return {
-    messages: messages.map((message) => {
+    messages: messages.map((rawMessage) => {
+      const message = withArtifactReferences(rawMessage);
       if (message.renderKey) {
         return message;
       }
@@ -388,8 +407,9 @@ interface ChatState {
   removeRuntime: (sessionId: string) => void;
 
   addMessage: (sessionId: string, message: Message) => void;
-  replaceHistoryMessages: (sessionId: string, messages: Message[]) => void;
+  replaceHistoryMessages: (sessionId: string, messages: Message[], retainLiveTeamSegments?: boolean) => void;
   updateMessage: (sessionId: string, id: string, updates: Partial<Message>) => void;
+  setLastFinalReply: (sessionId: string, content: string, requestId?: string) => void;
   appendStreamContent: (sessionId: string, content: string, streamKey?: string) => void;
   appendReasoning: (
     sessionId: string,
@@ -427,7 +447,11 @@ interface ChatState {
   bumpThinkingAnchor: (sessionId: string) => void;
   setExecutionError: (sessionId: string, error: string | null) => void;
   setAgentGroupUnavailable: (sessionId: string, unavailable: boolean) => void;
-  setProcessing: (sessionId: string, status: boolean, options?: { newTurn?: boolean }) => void;
+  setProcessing: (
+    sessionId: string,
+    status: boolean,
+    options?: { newTurn?: boolean; fromLiveStatus?: boolean },
+  ) => void;
   setOrganizationProcessing: (sessionId: string, status: boolean) => void;
   setActiveExecutionId: (sessionId: string, executionId: string) => void;
   setThinking: (sessionId: string, status: boolean) => void;
@@ -454,6 +478,7 @@ interface ChatState {
    */
   settleLifecycleStoppedSession: (sessionId: string) => void;
   setSwitchingMode: (sessionId: string, switching: boolean) => void;
+  setModeSwitchPending: (sessionId: string, pending: boolean) => void;
   setNewSession: (sessionId: string, isNew: boolean) => void;
   addToolCall: (
     sessionId: string,
@@ -634,7 +659,24 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     });
   },
 
-  replaceHistoryMessages: (sessionId, messages) => {
+  setLastFinalReply: (sessionId, content, requestId) => {
+    set((state) => {
+      const runtime = state.runtimes[sessionId];
+      if (!runtime) return state;
+      const inputs = runtime.messages.filter((message) => message.role === 'user');
+      const lastInput = inputs.at(-1);
+      const user = requestId
+        ? inputs.find((message) => message.inputRequestId === requestId || message.outputOrder?.requestId === requestId)
+        : lastInput?.inputRequestId === undefined ? lastInput : undefined;
+      const previousInput = inputs.find((message) => message.id === runtime.lastFinalReply?.userMessageId);
+      if (user && previousInput && inputs.indexOf(user) < inputs.indexOf(previousInput)) return state;
+      return { runtimes: { ...state.runtimes, [sessionId]: {
+        ...runtime, lastFinalReply: content ? { content, userMessageId: user?.id ?? null, requestId } : null,
+      } } };
+    });
+  },
+
+  replaceHistoryMessages: (sessionId, messages, retainLiveTeamSegments = false) => {
     if (!sessionId.includes(CONVERSATION_KEY_SEPARATOR)) {
       const teams = new Map<string, Message[]>();
       for (const message of messages) {
@@ -645,7 +687,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       }
       for (const [teamId, history] of teams) {
         useChatStore.getState().ensureTeamRuntime(sessionId, teamId);
-        useChatStore.getState().replaceHistoryMessages(conversationKey(sessionId, teamId), history);
+        useChatStore.getState().replaceHistoryMessages(conversationKey(sessionId, teamId), history, retainLiveTeamSegments);
       }
       messages = messages.flatMap((message) => {
         if (!message.teamId) return [message];
@@ -660,7 +702,12 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
         clearTimeout(runtime.evolutionStatusClearTimer);
       }
       const assigned = assignMessageRenderKeys(
-        runtime, omitLiveQuestionHistory(sessionId, messages, runtime.pendingQuestions),
+        runtime,
+        omitLiveQuestionHistory(
+          sessionId,
+          retainLiveTeamSegments ? retainLiveTeamLeaderSegments(messages, runtime.messages) : messages,
+          runtime.pendingQuestions,
+        ),
       );
       return {
         runtimes: {
@@ -712,7 +759,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
           [sessionId]: {
             ...runtime,
             messages: runtime.messages.map((msg) =>
-              msg.id === id ? { ...msg, ...updates } : msg
+              msg.id === id ? withArtifactReferences({ ...msg, ...updates }) : msg
             ),
           },
         },
@@ -963,9 +1010,12 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
           ...state.runtimes,
           [sessionId]: {
             ...runtime,
-            messages: runtime.messages.map((msg) =>
-              msg.id === targetId ? { ...msg, isStreaming: false, teamStream: undefined } : msg
-            ),
+            messages: runtime.messages.map((msg): Message => msg.id === targetId ? {
+              ...msg,
+              isStreaming: false,
+              teamStream: undefined,
+              ...(isTeamLeaderSegment(msg) ? { teamOutput: { ...msg.teamOutput, state: 'closed' } } : {}),
+            } : msg),
             assistantStreamSplit: true,
           },
         },
@@ -1124,6 +1174,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
           [sessionId]: {
             ...runtime,
             foregroundIsProcessing: status,
+            processingEndRevision: runtime.processingEndRevision + (!status && options?.fromLiveStatus ? 1 : 0),
             ...(status && (turnStart || options?.newTurn) ? { turnRevision: runtime.turnRevision + 1 } : {}),
             isProcessing: status || runtime.organizationIsProcessing,
             ...(!status ? {
@@ -1276,6 +1327,21 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     });
   },
 
+  setModeSwitchPending: (sessionId, pending) => {
+    set((state) => {
+      const existing = state.runtimes[sessionId];
+      if (existing ? existing.modeSwitchPending === pending : !pending) return state;
+      // A pending switch is recorded even before the Session's runtime exists.
+      const runtime = existing ?? createEmptyRuntime();
+      return {
+        runtimes: {
+          ...state.runtimes,
+          [sessionId]: { ...runtime, modeSwitchPending: pending },
+        },
+      };
+    });
+  },
+
   setCanContinueQueuedSessionMessages: (sessionId, canContinue) => {
     set((state) => {
       const runtime = state.runtimes[sessionId] ?? createEmptyRuntime();
@@ -1406,7 +1472,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       return {
         runtimes: {
           ...state.runtimes,
-          [sessionId]: { ...runtime, interruptSettledEpoch: Date.now() },
+          [sessionId]: { ...runtime, interruptSettledEpoch: Math.max(Date.now(), (runtime.interruptSettledEpoch ?? 0) + 1) },
         },
       };
     });
@@ -1936,18 +2002,27 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       const runtime = state.runtimes[sessionId];
       if (!runtime) return state;
       // History pages may overlap live Team events whose transport IDs differ.
-      const existing = new Set(runtime.messages);
       const history = omitLiveQuestionHistory(sessionId, olderFirst, runtime.pendingQuestions);
-      const incoming = mergeUniqueMessages([...runtime.messages, ...history])
+      const segments = new Map(history.filter(isTeamLeaderSegment).map((message) => [message.id, message]));
+      const matched = new Set<string>();
+      const current = runtime.messages.map((message) => {
+        const segment = segments.get(message.id);
+        if (!segment) return message;
+        matched.add(message.id);
+        // A live row remains visible while this page is still unpublished.
+        return reconcileTeamLeaderHistoryMessage(message, segment, message.historyBatchSeq ?? 0);
+      });
+      const existing = new Set(current);
+      const incoming = mergeUniqueMessages([...current, ...history.filter((message) => !matched.has(message.id))])
         .filter((message) => !existing.has(message));
-      if (!incoming.length) return state;
+      if (!incoming.length && !matched.size) return state;
       const assigned = assignMessageRenderKeys(runtime, incoming);
       return {
         runtimes: {
           ...state.runtimes,
           [sessionId]: {
             ...runtime,
-            messages: [...assigned.messages, ...runtime.messages],
+            messages: [...assigned.messages, ...current],
             messageRenderKeySeq: assigned.messageRenderKeySeq,
           },
         },
@@ -1968,6 +2043,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
           [sessionId]: {
             ...runtime,
             messages: [],
+            lastFinalReply: null,
             currentStreamContent: '',
             currentStreamId: null,
             streamBuffers: new Map(),
@@ -2032,6 +2108,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
         !runtime ||
         runtime.isProcessing ||
         runtime.isPaused ||
+        runtime.modeSwitchPending ||
         runtime.pendingQuestions.length ||
         runtime.taskQueue.some((task) => task.status === 'sending')
       )
@@ -2063,6 +2140,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
         runtime.isPaused ||
         runtime.isLoadingHistory ||
         runtime.switchingMode ||
+        runtime.modeSwitchPending ||
         runtime.pendingQuestions.length
       )
         return state;

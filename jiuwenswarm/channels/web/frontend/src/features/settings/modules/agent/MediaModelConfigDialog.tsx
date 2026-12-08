@@ -1,3 +1,4 @@
+import { useModelConfigSave } from '../../services/useModelConfigSave';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { VendorFetchModelsResult, VendorPreset, VendorPresetMap } from '../../../../types';
@@ -10,7 +11,7 @@ import { ModelNameField } from '../models/ModelNameField';
 import { ModelProviderSelect } from '../models/ModelProviderSelect';
 import { ContextWindowField } from '../models/ContextWindowField';
 import { parseContextWindowTokens } from '../models/contextWindow';
-import { ModelConfigSaveCancelled, type ModelConfigDialogExtension } from './modelConfigDialogExtension';
+import { type ModelConfigDialogExtension } from './modelConfigDialogExtension';
 import {
   CUSTOM_VENDOR_SELECTION,
   findVendorPreset,
@@ -124,18 +125,14 @@ export function MediaModelConfigDialog({
   const form = useForm<MediaModelDraft>({ initialValues });
   useFormState(form);
   const values = form.getValues();
-  useEffect(() => {
-    if (extension?.fieldErrors) form.setErrors(extension.fieldErrors);
-  }, [extension?.fieldErrors, form]);
   const [catalog, setCatalog] = useState<VendorPresetMap>(EMPTY_VENDOR_CATALOG);
   const [catalogLoading, setCatalogLoading] = useState(isConnected);
   const [catalogError, setCatalogError] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const { submitting, saveError, setSaveError, persist: persistConfig } = useModelConfigSave(onClose);
   const [testing, setTesting] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [fetchStatus, setFetchStatus] = useState('');
-  const [saveError, setSaveError] = useState('');
   const [validationFailure, setValidationFailure] = useState<{
     error: string;
     values: MediaModelDraft;
@@ -467,32 +464,21 @@ export function MediaModelConfigDialog({
     ),
   });
 
-  const persist = async (draft: MediaModelDraft) => {
-    setSubmitting(true);
-    setSaveError('');
-    try {
-      const saveResult = await save(
-        buildMediaModelConfigUpdates(draft, catalog, modality, enableOnSave),
-        `settingsPanel.agent.${modality}`,
-      );
-      onSaved(saveResult);
-      onClose();
-    } catch (error) {
-      if (error instanceof ModelConfigSaveCancelled) return;
-      setSaveError(error instanceof Error ? error.message : t('settingsPanel.feedback.saveFailed'));
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const persist = (draft: MediaModelDraft) => persistConfig(async () => {
+    const saveResult = await save(buildMediaModelConfigUpdates(draft, catalog, modality, enableOnSave),
+      `settingsPanel.agent.${modality}`);
+    onSaved(saveResult);
+  });
 
   const confirm = async () => {
+    setSaveError('');
+    const metadataValid = extension?.validate() ?? true;
     if (Object.keys(errors).length) {
       form.validate();
       return;
     }
     const result = form.validate();
-    if (!result.valid) return;
-    setSaveError('');
+    if (!result.valid || !metadataValid) return;
     setValidationFailure(null);
     if (!probeBeforeSave) {
       await persist(result.values);

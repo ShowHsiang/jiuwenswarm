@@ -959,7 +959,7 @@ async def test_manager_confirmation_returns_typed_failure_without_writing(enviro
 
     hub, skills, _, installer = environment
     monkeypatch.setattr("jiuwenswarm.common.config.get_config", lambda: {
-        "symphony": {"evolution": {"flow": {"enabled": True}}},
+        "symphony": {"orchestration": {"experience": {"enabled": True}}},
     })
     plan = await _prepare(hub, installer)
     directory = installer.work_dir / "plans" / plan["plan_id"]
@@ -995,7 +995,7 @@ async def test_manager_confirmation_returns_typed_failure_without_writing(enviro
 @pytest.mark.asyncio
 async def test_discovery_off_blocks_new_confirmation_but_not_accepted_install(environment, monkeypatch):
     hub, skills, _, installer = environment
-    config = {"symphony": {"evolution": {"flow": {"enabled": False}}}}
+    config = {"symphony": {"orchestration": {"experience": {"enabled": False}}}}
     monkeypatch.setattr("jiuwenswarm.common.config.get_config", lambda: config)
     # Old deployment settings cannot bypass the persisted UI switch.
     monkeypatch.setenv("SKILLPACK_PRODUCTIZATION_ENABLED", "true")
@@ -1017,11 +1017,11 @@ async def test_discovery_off_blocks_new_confirmation_but_not_accepted_install(en
         return await original_commit(*args, **kwargs)
 
     monkeypatch.setattr(installer, "commit", delayed_commit)
-    config["symphony"]["evolution"]["flow"]["enabled"] = True
+    config["symphony"]["orchestration"]["experience"]["enabled"] = True
     task = asyncio.create_task(manager.handle_skills_team_skills_hub_install(params))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        config["symphony"]["evolution"]["flow"]["enabled"] = False
+        config["symphony"]["orchestration"]["experience"]["enabled"] = False
     finally:
         resume.set()
     result = await task
@@ -1109,9 +1109,11 @@ async def test_manager_marketplace_confirm_and_shared_member_lifecycle(tmp_path,
     from jiuwenswarm.server.runtime.skill.skill_manager import SkillManager
 
     monkeypatch.setattr("jiuwenswarm.common.config.get_config", lambda: {
-        "symphony": {"evolution": {"flow": {"enabled": True}}},
+        "symphony": {"orchestration": {"experience": {"enabled": True}}},
     })
     monkeypatch.setenv("TEAM_SKILLS_HUB_BASE_URL", "https://localhost")
+    # HubFixture 使用 https://localhost/*.zip；CI 可能已设置不含 localhost 的白名单。
+    monkeypatch.setenv("TEAM_SKILLS_HUB_ALLOWED_DOWNLOAD_HOSTS", "localhost")
     hub = HubFixture()
     manager = SkillManager(workspace_dir=str(tmp_path))
     monkeypatch.setattr(manager, "_get_mirror_skills_dirs", lambda: [])
@@ -1355,31 +1357,29 @@ async def test_skill_mutations_run_off_event_loop_and_report_lock_contention(
 
 @pytest.mark.asyncio
 async def test_skill_toggle_waits_out_a_short_inventory_lock(inventory_commit_manager, monkeypatch):
-    import threading
-
-    monkeypatch.setattr(manager_module, "_SKILL_TOGGLE_LOCK_TIMEOUT_SECONDS", 2)
+    monkeypatch.setattr(manager_module, "_SKILL_TOGGLE_LOCK_TIMEOUT_SECONDS", 15)
     _write_skill(inventory_commit_manager._skills_dir / "first-skill", "first-skill")
-    held, release = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    contended = asyncio.Event()
+    mutex = inventory_mutex(inventory_commit_manager.skills_dir)
+    acquire_once = mutex._acquire
 
-    def hold_lock():
-        with inventory_mutex(inventory_commit_manager._skills_dir):
-            held.set()
-            assert release.wait(2)
+    def observe_acquisition():
+        acquire_once()
+        if not mutex.is_locked:
+            loop.call_soon_threadsafe(contended.set)
 
-    holder = threading.Thread(target=hold_lock)
-    holder.start()
+    monkeypatch.setattr(mutex, "_acquire", observe_acquisition)
+    mutex.acquire()
+    task = asyncio.create_task(
+        inventory_commit_manager.handle_skills_toggle({"name": "first-skill", "enabled": False})
+    )
     try:
-        assert held.wait(2)
-        task = asyncio.create_task(
-            inventory_commit_manager.handle_skills_toggle({"name": "first-skill", "enabled": False})
-        )
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(contended.wait(), timeout=10)
         assert not task.done()
-        release.set()
-        result = await task
     finally:
-        release.set()
-        holder.join(timeout=2)
+        mutex.release()
+        result = await task
 
     assert result["success"] is True
     assert result["enabled"] is False

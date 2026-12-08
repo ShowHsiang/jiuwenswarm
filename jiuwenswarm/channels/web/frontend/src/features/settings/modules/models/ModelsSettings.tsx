@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check } from 'lucide-react';
+import { webClient } from '../../../../services/webClient';
 import { useTranslation } from 'react-i18next';
 import type { ModelEntry, ModelGroup, VendorPresetMap } from '../../../../types';
 import { Button, Tag } from '../../../../components/ui';
@@ -76,6 +77,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isOptionalNumberOrNull(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === 'number';
+}
+
 export function parseModelResource(payload: unknown): ModelEntry {
   if (!isRecord(payload) || !isRecord(payload.model)) throw new Error('INVALID_MODEL_RESOURCE');
   const model = payload.model;
@@ -97,6 +102,7 @@ export function parseModelResource(payload: unknown): ModelEntry {
     temperature: typeof config.temperature === 'number' ? config.temperature : undefined,
     reasoning_level: typeof config.reasoning_level === 'string' ? config.reasoning_level : '',
     context_window_tokens: typeof config.context_window === 'number' ? config.context_window : undefined,
+    max_tokens: typeof config.max_tokens === 'number' ? config.max_tokens : undefined,
     is_default: model.is_default === true,
     vendor_key: typeof client.vendor_key === 'string' ? client.vendor_key : undefined,
     plan:
@@ -127,6 +133,7 @@ export function buildModelResourcePayload(model: ModelEntry): Record<string, unk
   if (model.temperature !== undefined) config.temperature = model.temperature;
   config.reasoning_level = model.reasoning_level ?? '';
   if (model.context_window_tokens !== undefined) config.context_window = model.context_window_tokens;
+  if (model.max_tokens !== undefined) config.max_tokens = model.max_tokens;
   return {
     ...(model.model_id ? { model_id: model.model_id } : {}),
     alias: model.alias ?? '',
@@ -167,7 +174,8 @@ export function parseModelsPayload(payload: unknown): {
         ((model as ModelEntry).api_key === undefined || typeof (model as ModelEntry).api_key === 'string') &&
         ((model as ModelEntry).has_api_key === undefined || typeof (model as ModelEntry).has_api_key === 'boolean') &&
         typeof (model as ModelEntry).model_provider === 'string' &&
-        typeof (model as ModelEntry).reasoning_level === 'string',
+        typeof (model as ModelEntry).reasoning_level === 'string' &&
+        isOptionalNumberOrNull((model as ModelEntry).max_tokens),
     )
   ) {
     throw new Error('INVALID_MODELS_LIST');
@@ -178,6 +186,7 @@ export function parseModelsPayload(payload: unknown): {
   const normalizedModels = (models as ModelEntry[]).map((model) => ({
     ...model,
     api_key: typeof model.api_key === 'string' ? model.api_key : '',
+    max_tokens: typeof model.max_tokens === 'number' ? model.max_tokens : undefined,
   }));
   return { models: normalizedModels, modelGroups, activeModel };
 }
@@ -214,6 +223,8 @@ export function ModelsSettings({ tabs, defaultTab, disabled = false }: ModelsSet
   const editableModels = useMemo(() => getEditableModels(models), [models]);
   const hasModelsError = Boolean(modelsError);
   const actionsDisabled = !isConnected || modelsLoading || hasModelsError || saving;
+  const addModelDisabled = !isConnected || saving;
+  const modelDialogOpen = dialog !== null;
 
   const applyCatalog = useCallback(
     (parsed: { models: ModelEntry[]; modelGroups: ModelGroup[]; activeModel?: string }) => {
@@ -296,12 +307,21 @@ export function ModelsSettings({ tabs, defaultTab, disabled = false }: ModelsSet
     return () => clearTimeout(timer);
   }, [isConnected, loadModels, modelsError, modelsLoading, modelsRetryable, modelsRetryCount]);
 
+  useEffect(() => webClient.on('models.updated', () => {
+    void loadModels();
+    checkRefreshStatus();
+  }), [loadModels, checkRefreshStatus]);
+
   const closeModelDialog = useCallback(() => {
     catalogRequestId.current += 1;
     setCatalogLoading(false);
     setCatalogError('');
     setDialog(null);
   }, []);
+
+  useEffect(() => {
+    if (modelDialogOpen) void loadCatalog();
+  }, [loadCatalog, modelDialogOpen]);
 
   useEffect(() => {
     void reloadModels();
@@ -326,7 +346,8 @@ export function ModelsSettings({ tabs, defaultTab, disabled = false }: ModelsSet
 
   const openModelDialog = useCallback(
     async (nextDialog: { model?: ModelEntry }) => {
-      void loadCatalog();
+      setCatalogLoading(true);
+      setCatalogError('');
       if (!nextDialog.model?.model_id) {
         setDialog(nextDialog);
         return;
@@ -341,7 +362,7 @@ export function ModelsSettings({ tabs, defaultTab, disabled = false }: ModelsSet
         });
       }
     },
-    [loadCatalog, request, showValidationToast, t],
+    [request, showValidationToast, t],
   );
 
   const saveModel = async (
@@ -704,7 +725,7 @@ export function ModelsSettings({ tabs, defaultTab, disabled = false }: ModelsSet
             action={
               <Button
                 variant="primary"
-                disabled={actionsDisabled}
+                disabled={addModelDisabled}
                 onClick={() => void openModelDialog({})}
                 data-testid="settings-models-add-btn"
               >
@@ -799,10 +820,13 @@ export function ModelsSettings({ tabs, defaultTab, disabled = false }: ModelsSet
         <ModelDialog
           model={dialog.model}
           models={models}
+          modelsLoading={modelsLoading}
+          modelsError={modelsError}
           catalog={catalog}
           catalogLoading={catalogLoading}
           catalogError={catalogError}
           saving={saving}
+          onRetryModels={() => void reloadModels()}
           onRetryCatalog={() => void loadCatalog()}
           onClose={closeModelDialog}
           onSave={async (next) => {

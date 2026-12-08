@@ -14,6 +14,94 @@ def empty_state():
     return migrate_catalogue({}, {})
 
 
+@pytest.mark.parametrize("endpoint", ["ws://localhost:18809/v1/duplex", "wss://example.invalid/v1/realtime?duplex=1"])
+def test_vllm_realtime_catalogue_allows_explicitly_unauthenticated_deployments(endpoint):
+    model = {
+        "model_id": f"mm_{uuid4()}", "display_name": "Managed duplex",
+        "purpose": "realtime", "capabilities": ["realtime", "realtime_vision"],
+        "connection": {"provider": "vllm_omni_ws", "protocol": "realtime",
+                       "api_base": endpoint, "api_key": "", "model_name": "served-model", "voice": ""},
+    }
+    updated, result = transition(empty_state(), "models.upsert", {"mode": "create", "model": model})
+    assert updated["models"][0]["connection"] == model["connection"]
+    assert result["changed_tools"] == []
+    validate_catalogue(updated)
+
+
+def test_vllm_realtime_import_preserves_saved_optional_credentials(tmp_path, monkeypatch):
+    from jiuwenswarm.common.multimodal_store import MultimodalStore
+
+    for key in ("QWEN_OMNI_API_KEY", "DOUBAO_REALTIME_API_KEY", "VIDEO_REALTIME_MODEL_ID", "VLLM_OMNI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("VIDEO_REALTIME_PROVIDER", "vllm_omni_ws")
+    monkeypatch.setenv("VLLM_OMNI_REALTIME_URL", "ws://localhost:18809/v1/duplex")
+    monkeypatch.setenv("VLLM_OMNI_MODEL_NAME", "served-model")
+    state = empty_state()
+    updates = MultimodalStore._import_realtime_models(tmp_path / "config.yaml", state)
+    assert len(state["models"]) == 1
+    model = state["models"][0]
+    assert model["connection"]["provider"] == "vllm_omni_ws"
+    assert model["connection"]["api_key"] == ""
+    assert updates["VIDEO_REALTIME_MODEL_ID"] == model["model_id"]
+    assert MultimodalStore._import_realtime_models(tmp_path / "config.yaml", state) == {}
+
+
+@pytest.mark.parametrize("caps", [[], ["realtime"], ["realtime", "realtime_vision"]])
+def test_realtime_model_uses_catalogue_without_binding_http_tools(caps):
+    model = {
+        "model_id": f"mm_{uuid4()}", "display_name": "Realtime",
+        "purpose": "realtime", "capabilities": caps,
+        "connection": {"provider": "qwen_omni", "protocol": "realtime",
+                       "api_base": "wss://example.invalid/realtime", "api_key": "test-key",
+                       "model_name": "omni", "voice": "Tina"},
+    }
+    state = empty_state()
+    updated, result = transition(state, "models.upsert", {"mode": "create", "model": model})
+    assert updated["tools"] == state["tools"]
+    assert result["changed_tools"] == []
+    assert updated["models"][0]["connection"] == model["connection"]
+    validate_catalogue(updated)
+    deleted, _ = transition(updated, "models.delete", {"model_id": model["model_id"]})
+    assert deleted["models"] == []
+
+
+@pytest.mark.parametrize("provider,endpoint", [
+    ("qwen_omni", "https://example.invalid"),
+    ("unsupported", "wss://example.invalid"),
+    ("doubao", "wss://user:secret@example.invalid"),
+])
+def test_realtime_model_rejects_incompatible_connections(provider, endpoint):
+    with pytest.raises(MultimodalError, match="MM_VALIDATION_FAILED"):
+        validate_model({
+            "model_id": f"mm_{uuid4()}", "display_name": "Realtime",
+            "purpose": "realtime", "capabilities": [],
+            "connection": {"provider": provider, "protocol": "realtime",
+                           "api_base": endpoint, "api_key": "test", "model_name": "omni"},
+        })
+
+
+def test_saved_realtime_connection_is_imported_once(tmp_path, monkeypatch):
+    from jiuwenswarm.common.multimodal_store import MultimodalStore
+
+    monkeypatch.delenv("VLLM_OMNI_REALTIME_URL", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_MODEL_NAME", raising=False)
+    monkeypatch.setenv("QWEN_OMNI_API_KEY", "saved-key")
+    monkeypatch.setenv("QWEN_OMNI_MODEL_NAME", "saved-model")
+    monkeypatch.setenv("VIDEO_REALTIME_PROVIDER", "qwen_omni")
+    monkeypatch.delenv("VIDEO_REALTIME_MODEL_ID", raising=False)
+    monkeypatch.delenv("DOUBAO_REALTIME_API_KEY", raising=False)
+    state = empty_state()
+    updates = MultimodalStore._import_realtime_models(tmp_path / "config.yaml", state)
+    model = state["models"][0]
+    assert model["purpose"] == "realtime"
+    assert model["connection"]["api_key"] == "saved-key"
+    assert model["connection"]["model_name"] == "saved-model"
+    assert updates["VIDEO_REALTIME_MODEL_ID"] == model["model_id"]
+    assert MultimodalStore._import_realtime_models(tmp_path / "config.yaml", state) == {}
+    assert len(state["models"]) == 1
+    validate_catalogue(state)
+
+
 def model_for(capabilities, name="model-a"):
     generation = capabilities[0] in ("visual_gen", "video_gen")
     return {"model_id": f"mm_{uuid4()}", "display_name": name,
@@ -23,18 +111,93 @@ def model_for(capabilities, name="model-a"):
                            **({} if generation else {"context_window_tokens": 262144})}}
 
 
-def create(state, model):
-    return transition(state, "models.upsert", {"mode": "create", "model": model})[0]
+def create(state, model, enabled=True):
+    activation_tools = [tool for tool in model["capabilities"] if not state["tools"][tool]["enabled"]]
+    return transition(state, "models.upsert", {"mode": "create", "model": model,
+                                              "tool_activation": {"tools": activation_tools, "enabled": enabled}})[0]
 
 
-def test_new_model_binds_all_unbound_capabilities_without_overwriting_choice_or_switch():
-    first = model_for(["vision"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_new_model_confirms_closed_tools_in_batch_and_preserves_enabled_tools(enabled):
+    first = model_for(["vision", "audio"])
     state = create(empty_state(), first)
-    state, _ = transition(state, "tools.update", {"tool_id": "vision", "enabled": False})
-    second = model_for(["vision", "audio"])
-    state = create(state, second)
-    assert state["tools"]["vision"] == {"model_id": first["model_id"], "enabled": False}
-    assert state["tools"]["audio"] == {"model_id": second["model_id"], "enabled": True}
+    state["tools"]["audio"]["enabled"] = False
+    second = model_for(["vision", "audio", "video"])
+    original = deepcopy(state)
+    params = {"mode": "create", "model": second}
+    with pytest.raises(MultimodalError, match="MM_CONFIRM_REQUIRED") as error:
+        transition(state, "models.upsert", params)
+    assert error.value.payload["affected_tools"] == []
+    assert error.value.payload["activation_tools"] == ["audio", "video"]
+    assert state == original
+    updated, _ = transition(state, "models.upsert", {
+        **params, "tool_activation": {"tools": ["audio", "video"], "enabled": enabled},
+    })
+    assert updated["tools"]["vision"] == {"model_id": first["model_id"], "enabled": True}
+    assert updated["tools"]["audio"] == {
+        "model_id": second["model_id"] if enabled else first["model_id"], "enabled": enabled,
+    }
+    assert updated["tools"]["video"] == {"model_id": second["model_id"], "enabled": enabled}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_edit_only_confirms_new_capabilities_and_can_replace_a_disabled_binding(enabled):
+    first = model_for(["vision"])
+    second = model_for(["audio"])
+    state = create(create(empty_state(), first, enabled=False), second, enabled=False)
+    edited = deepcopy(first)
+    edited["capabilities"] = ["vision", "audio", "video"]
+    params = {"mode": "update", "model": edited}
+    with pytest.raises(MultimodalError, match="MM_CONFIRM_REQUIRED") as error:
+        transition(state, "models.upsert", params)
+    assert error.value.payload["activation_tools"] == ["audio", "video"]
+    updated, _ = transition(state, "models.upsert", {
+        **params, "tool_activation": {"tools": ["audio", "video"], "enabled": enabled},
+    })
+    assert updated["tools"]["vision"] == state["tools"]["vision"]
+    assert updated["tools"]["audio"] == {
+        "model_id": first["model_id"] if enabled else second["model_id"], "enabled": enabled,
+    }
+    assert updated["tools"]["video"] == {"model_id": first["model_id"], "enabled": enabled}
+
+
+@pytest.mark.parametrize("activation", [
+    None, True, {}, {"tools": ["vision"], "enabled": "true"},
+    {"tools": ["vision", "vision"], "enabled": True},
+    {"tools": ["vision", None], "enabled": True},
+    {"tools": ["audio"], "enabled": False},
+])
+def test_missing_or_invalid_activation_confirmation_cannot_save(activation):
+    state = empty_state()
+    original = deepcopy(state)
+    with pytest.raises(MultimodalError, match="MM_CONFIRM_REQUIRED") as error:
+        transition(state, "models.upsert", {"mode": "create", "model": model_for(["vision"]),
+                                              "tool_activation": activation})
+    assert error.value.payload["activation_tools"] == ["vision"]
+    assert state == original
+
+
+def test_confirmation_is_recomputed_when_a_tool_is_enabled_by_another_request():
+    existing = model_for(["vision"])
+    state = create(empty_state(), existing)
+    new = model_for(["vision", "audio"])
+    params = {"mode": "create", "model": new,
+              "tool_activation": {"tools": ["vision", "audio"], "enabled": True}}
+    with pytest.raises(MultimodalError, match="MM_CONFIRM_REQUIRED") as error:
+        transition(state, "models.upsert", params)
+    assert error.value.payload["activation_tools"] == ["audio"]
+    params["tool_activation"]["tools"] = ["audio"]
+    updated, _ = transition(state, "models.upsert", params)
+    assert updated["tools"]["vision"] == state["tools"]["vision"]
+    assert updated["tools"]["audio"] == {"model_id": new["model_id"], "enabled": True}
+
+
+def test_create_retry_does_not_reenable_a_model_saved_with_tools_off():
+    model = model_for(["vision"])
+    state = create(empty_state(), model, enabled=False)
+    updated, result = transition(state, "models.upsert", {"mode": "create", "model": model})
+    assert updated == state
+    assert result["changed"] is False
 
 
 def test_edit_adds_capability_and_updates_connection_for_enabled_and_disabled_references():
@@ -43,7 +206,8 @@ def test_edit_adds_capability_and_updates_connection_for_enabled_and_disabled_re
     state["tools"]["audio"]["enabled"] = False
     model["capabilities"].append("video")
     model["connection"]["api_base"] = "https://updated.invalid/v1"
-    candidate, result = transition(state, "models.upsert", {"mode": "update", "model": model})
+    candidate, result = transition(state, "models.upsert", {"mode": "update", "model": model,
+                                                           "tool_activation": {"tools": ["video"], "enabled": True}})
     assert candidate["tools"]["audio"]["enabled"] is False
     assert candidate["tools"]["video"]["enabled"] is True
     assert result["changed_tools"] == ["vision", "audio", "video"]
@@ -64,6 +228,7 @@ def test_reference_confirmation_includes_off_tools_and_fallback_preserves_each_s
         edited["capabilities"] = ["video_gen"]
         edited["connection"].pop("context_window_tokens")
         params.update(mode="update", model=edited)
+        params["tool_activation"] = {"tools": ["video_gen"], "enabled": False}
     original = deepcopy(state)
     with pytest.raises(MultimodalError) as error:
         transition(state, operation, params)

@@ -1,6 +1,6 @@
 import type { OfficeApp, Surface } from './appContract';
 import type {
-  ClientToolExecutor, ClientToolRequest, ClientToolResult, ContentBlock, ToolImage,
+  ClientToolExecutor, ClientToolRequest, ClientToolResult, ContentBlock, SessionId, ToolImage,
 } from './clientAttachment';
 import { withMutationRecord } from './clientToolOutcome';
 import { isRecord, type JsonObject } from './gatewayClient';
@@ -31,6 +31,7 @@ export interface ClientToolRuntime<Name extends string = string> {
     downloads: Readonly<Record<string, string>>;
     /** The conversation that made the call. */
     sessionId?: string;
+    iconSvg?: string;
   }): Promise<ClientToolResponse>;
 }
 
@@ -62,16 +63,16 @@ export interface ToolTelemetry {
  * concurrently, writes one at a time in the host write queue.
  */
 export class ClientToolDispatcher implements ClientToolExecutor {
-  /** Advanced by ``cancelAll``; a write still queued from before does not run. */
-  private generation = 0;
+  /** Advanced for a conversation by ``cancel``; a write of it still queued from before does not run. */
+  private readonly generations = new Map<SessionId | undefined, number>();
 
   constructor(
     private readonly app: OfficeApp, private readonly runtime: ClientToolRuntime,
     private readonly writes: HostWriteQueue,
   ) {}
 
-  cancelAll(): void {
-    this.generation += 1;
+  cancel(sessionId: SessionId): void {
+    this.generations.set(sessionId, (this.generations.get(sessionId) ?? 0) + 1);
   }
 
   async execute(request: ClientToolRequest): Promise<ClientToolResult> {
@@ -82,18 +83,20 @@ export class ClientToolDispatcher implements ClientToolExecutor {
         { elapsed_ms: 0, queue_wait_ms: 0, host: {} });
     }
     const started = Date.now();
-    const generation = this.generation;
+    const generation = this.generations.get(request.sessionId);
     const mutating = contract.isMutating(toolName);
     let hostStarted = false;
     let answered = false;
     const run = async (): Promise<ClientToolResponse> => {
       // Cancelled, or already answered at its deadline while it waited: it never reaches the host.
-      if (answered || generation !== this.generation) return notApplied('CLIENT_TOOL_CANCELLED', 'Tool call cancelled');
+      if (answered || generation !== this.generations.get(request.sessionId)) {
+        return notApplied('CLIENT_TOOL_CANCELLED', 'Tool call cancelled');
+      }
       hostStarted = true;
       try {
         return await this.runtime.execute(
           { callId: request.requestId, toolName, input: request.input, downloads: request.downloads,
-            sessionId: request.sessionId });
+            sessionId: request.sessionId, iconSvg: request.iconSvg });
       } catch (error) {
         return { ok: false, error: {
           code: 'CLIENT_TOOL_EXECUTION_FAILED', message: error instanceof Error ? error.message : String(error),

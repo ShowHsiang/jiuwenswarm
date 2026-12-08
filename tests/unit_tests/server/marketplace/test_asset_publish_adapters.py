@@ -214,6 +214,75 @@ def test_agent_group_rejects_windows_absolute_member_reference(tmp_path):
     assert error.value.field == "persona.dir"
 
 
+def _agent_group_with_leader(tmp_path, *, instruction):
+    root = package(
+        tmp_path,
+        "agent_group",
+        instruction=instruction,
+        agents=["leader"],
+    )
+    write(
+        root,
+        "agents/leader/manifest.json",
+        {
+            "package_type": "agent_template",
+            "name": "Team Lead",
+            "description": "Leads the work",
+            "persona": {"dir": "."},
+        },
+    )
+    (root / "agents/leader/AGENT.md").write_text("# Lead")
+    return root
+
+
+def test_agent_group_accepts_bilingual_instruction_map(tmp_path):
+    instruction = {
+        "zh": "团长协调成员完成交付。",
+        "en": "The leader coordinates members to deliver.",
+    }
+    root = _agent_group_with_leader(tmp_path, instruction=instruction)
+    result = run(
+        root,
+        "agent_group",
+        {"display_name": "Bilingual Team", "description": "Published team"},
+    )
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["instruction"] == instruction
+    assert result["wrapper"] is None
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        {"zh": "只有中文"},
+        {"en": "English only"},
+        {"cn": "legacy cn key"},
+    ],
+)
+def test_agent_group_accepts_single_slot_instruction_map(tmp_path, instruction):
+    root = _agent_group_with_leader(tmp_path, instruction=instruction)
+    run(root, "agent_group", {"description": "Published team"})
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["instruction"] == instruction
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        {"fr": "bonjour"},
+        {"zh": ""},
+        {"zh": "ok", "en": 1},
+        [],
+        12,
+    ],
+)
+def test_agent_group_rejects_invalid_instruction_shapes(tmp_path, instruction):
+    root = _agent_group_with_leader(tmp_path, instruction=instruction)
+    with pytest.raises(PublishValidationError) as error:
+        run(root, "agent_group", {"description": "Published team"})
+    assert error.value.field == "instruction"
+
+
 def mcp(tmp_path, server):
     root = package(
         tmp_path,
@@ -242,6 +311,47 @@ def test_mcp_placeholder_needs_schema(tmp_path):
     write(root, "manifest.json", manifest)
     write(root, "token-schema.json", {"fields": [{"key": "TOKEN", "required": True}]})
     assert run(root, "mcp")["wrapper"] is None
+
+
+@pytest.mark.parametrize(
+    "declares_entrypoint, extra_args, env, expected_error",
+    [
+        (True, [], {}, None),
+        (False, [], {}, "UNDEFINED_PLACEHOLDER"),
+        (True, [], {"OTHER": "${MCP_PACKAGE_ENTRYPOINT}"}, "UNDEFINED_PLACEHOLDER"),
+        (True, ["--path=${MCP_PACKAGE_ENTRYPOINT}"], {}, "UNDEFINED_PLACEHOLDER"),
+        (True, ["${OTHER}"], {}, "UNDEFINED_PLACEHOLDER"),
+        (True, ["${MCP_PACKAGE_ENTRYPOINT}"], {}, "INVALID_PACKAGE"),
+    ],
+)
+def test_mcp_publish_only_exempts_the_declared_entrypoint_arg(
+    tmp_path, declares_entrypoint, extra_args, env, expected_error
+):
+    integration = {"type": "stdio-mcp", "file": "mcp.json"}
+    if declares_entrypoint:
+        integration["entrypoint"] = "server.py"
+    root = package(tmp_path, "mcp", integration=integration)
+    (root / "server.py").write_text("# MCP entrypoint\n", encoding="utf-8")
+    write(root, "mcp.json", {
+        "mcpServers": {
+            "demo": {
+                "command": "python",
+                "args": ["-B", "${MCP_PACKAGE_ENTRYPOINT}", *extra_args],
+                "env": env,
+            }
+        }
+    })
+    config_path = root / "mcp.json"
+    before = config_path.read_bytes()
+
+    if expected_error is None:
+        assert run(root, "mcp")["wrapper"] is None
+    else:
+        with pytest.raises(PublishValidationError) as error:
+            run(root, "mcp")
+        assert error.value.code == expected_error
+
+    assert config_path.read_bytes() == before
 
 
 @pytest.mark.parametrize("header", ["Authorization", "authorization"])

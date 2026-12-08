@@ -22,6 +22,7 @@ import {
   normalizeModelOptions,
   rebaseModelDraft,
   reconcileModelReasoning,
+  reconcileModelOutputTokens,
   syncDisplayNameWithModelName,
   type ModelDraft,
   type ModelProtocol,
@@ -29,6 +30,8 @@ import {
 import { validateModelDraft } from './modelValidation';
 import { buildReasoningOptions, resolveModelReasoning } from './modelReasoning';
 import { ContextWindowField } from './ContextWindowField';
+import { OutputTokenField } from './OutputTokenField';
+import { getAnthropicOutputTokenCap } from './outputTokens';
 
 type ConnectionFailure = {
   error: string;
@@ -65,22 +68,28 @@ function getModelFetchKey(preset: VendorPreset, apiKey: string): string {
 export function ModelDialog({
   model,
   models,
+  modelsLoading,
+  modelsError,
   catalog,
   catalogLoading,
   catalogError,
   saving,
   onClose,
   onSave,
+  onRetryModels,
   onRetryCatalog,
 }: {
   model?: ModelEntry;
   models: ModelEntry[];
+  modelsLoading: boolean;
+  modelsError: string;
   catalog: VendorPresetMap;
   catalogLoading: boolean;
   catalogError: string;
   saving: boolean;
   onClose: () => void;
   onSave: (model: ModelEntry) => Promise<void>;
+  onRetryModels: () => void;
   onRetryCatalog: () => void;
 }) {
   const { t } = useTranslation();
@@ -129,9 +138,12 @@ export function ModelDialog({
   const reasoning = values.vendor_selection && !custom
     ? resolveModelReasoning(catalog, preset, values.model_name, values.protocol)
     : null;
+  const outputTokenCap = values.protocol === 'anthropic'
+    ? getAnthropicOutputTokenCap(values.model_name)
+    : undefined;
   const applyModelDraft = useCallback(
     (draft: ModelDraft): void => {
-      form.setValues(reconcileModelReasoning(draft, catalog));
+      form.setValues(reconcileModelReasoning(reconcileModelOutputTokens(draft), catalog));
       form.clearValidate('reasoning_level');
     },
     [catalog, form],
@@ -160,6 +172,10 @@ export function ModelDialog({
       if (next.alias !== current.alias) form.validate('alias');
     },
   });
+
+  const saveDisabled =
+    !isConnected || modelsLoading || Boolean(modelsError) || submitting || saving || testing || fetching ||
+    catalogLoading || Boolean(catalogError) || !catalog.reasoning || (account && openAIAccount.busy);
 
   const describePresetStatus = (targetPreset: VendorPreset | undefined, apiKey: string, options: readonly string[]) => {
     const statusKey = getPresetStatusKey(targetPreset, apiKey, options);
@@ -269,6 +285,7 @@ export function ModelDialog({
   };
 
   const validateAndSave = async () => {
+    if (saveDisabled) return;
     if (Object.keys(errors).length) {
       form.validate();
       return;
@@ -555,6 +572,32 @@ export function ModelDialog({
       />
     ),
   });
+  formItems.push({
+    name: 'max_tokens',
+    label: t('settingsPanel.models.outputTokens'),
+    component: 'custom',
+    required: values.protocol === 'anthropic',
+    helpTips: t('settingsPanel.models.outputTokensHint'),
+    onChange: invalidateConnectionState,
+    render: ({ id, value, error, disabled, onChange, onBlur }) => (
+      <OutputTokenField
+        id={id}
+        value={value}
+        error={error}
+        disabled={disabled}
+        placeholder={t('settingsPanel.models.outputTokensPlaceholder')}
+        presetLabel={t('settingsPanel.models.outputTokensPresets')}
+        unlimitedLabel={t('settingsPanel.models.outputTokensUnlimited')}
+        showUnlimited={values.protocol === 'openai'}
+        maxTokens={outputTokenCap}
+        onChange={(nextValue) => {
+          form.setFieldValue('max_tokens_is_default', false);
+          onChange(nextValue);
+        }}
+        onBlur={onBlur}
+      />
+    ),
+  });
   if (reasoning && reasoning.options.length > 0) {
     formItems.push({
       name: 'reasoning_level',
@@ -574,16 +617,7 @@ export function ModelDialog({
         title={t(model ? 'settingsPanel.models.editModel' : 'settingsPanel.models.addModel')}
         submitting={closeBlocked}
         confirmLoading={testing}
-        confirmDisabled={
-          !isConnected ||
-          saving ||
-          testing ||
-          fetching ||
-          catalogLoading ||
-          Boolean(catalogError) ||
-          !catalog.reasoning ||
-          (account && openAIAccount.busy)
-        }
+        confirmDisabled={saveDisabled}
         confirmLabel={t(
           testing
             ? 'settingsPanel.models.testingConnection'
@@ -597,14 +631,24 @@ export function ModelDialog({
         onConfirm={() => void validateAndSave()}
         onCancel={requestClose}
       >
-        {catalogLoading ? (
+        {modelsError ? (
           <div
-            className="settings-model-dialog__catalog-status"
-            role="status"
-            aria-live="polite"
-            data-testid="settings-model-dialog-catalog-loading"
+            className="settings-model-dialog__catalog-status settings-model-dialog__catalog-status--error"
+            role="alert"
+            data-testid="settings-model-dialog-models-error"
           >
-            {t('settingsPanel.models.catalogLoading')}
+            <span>
+              {t('settingsPanel.models.modelsLoadFailedDraftAvailable')}
+              <small>{modelsError}</small>
+            </span>
+            <Button
+              size="sm"
+              disabled={!isConnected || modelsLoading || testing || submitting || saving}
+              onClick={onRetryModels}
+              data-testid="settings-model-dialog-models-retry-btn"
+            >
+              {t('settingsPanel.feedback.retry')}
+            </Button>
           </div>
         ) : null}
         {catalogError ? (
@@ -629,7 +673,7 @@ export function ModelDialog({
         ) : null}
         <Form<ModelDraft>
           form={form}
-          disabled={testing || submitting || saving || !catalog.reasoning}
+          disabled={testing || submitting || saving}
           optionalText={t('common.optional')}
           showOptional={false}
           testIdPrefix="settings-model-dialog"
@@ -648,6 +692,7 @@ export function ModelDialog({
             api_base: [{ validator: () => errors.api_base }],
             reasoning_level: [{ validator: () => errors.reasoning_level }],
             context_window_tokens: [{ validator: () => errors.context_window_tokens }],
+            max_tokens: [{ validator: () => errors.max_tokens }],
           }}
           items={formItems}
         />
