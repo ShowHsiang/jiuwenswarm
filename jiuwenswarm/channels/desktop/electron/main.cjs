@@ -1340,7 +1340,12 @@ function emitBrowserState(entry) {
 
 function emitBrowserPanels() {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('browser:panels-changed', allBrowserPanels());
+    const panels = allBrowserPanels();
+    for (const panel of panels) {
+      const entry = browserViews.get(panel.panelId);
+      if (entry) entry.publishedBusy = panel.busy;
+    }
+    mainWindow.webContents.send('browser:panels-changed', panels);
   }
 }
 
@@ -1831,8 +1836,13 @@ function startBrowserEndpointsPublisher() {
   browserEndpointsTimer = setInterval(() => {
     writeBrowserEndpointsFile();
     // Reconcile leases even when an MCP process exits without DELETE or a page event.
-    // Reuse the endpoint heartbeat; a live lease must continue to report busy.
-    if (browserViews.size) emitBrowserPanels();
+    // Only publish a busy transition, not every historical panel on every tick.
+    for (const entry of browserViews.values()) {
+      if (hasLiveLease(entry) !== entry.publishedBusy) {
+        emitBrowserPanels();
+        break;
+      }
+    }
   }, BROWSER_ENDPOINTS_HEARTBEAT_MS);
   browserEndpointsTimer.unref();
 }

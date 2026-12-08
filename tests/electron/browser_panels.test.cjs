@@ -74,11 +74,20 @@ test('existing endpoint heartbeat reconciles dead leases without clearing anothe
   };
   vm.createContext(context);
   vm.runInContext(states + publisher, context);
+  context.emitBrowserPanels();
+  events.length = 0;
   context.startBrowserEndpointsPublisher();
-  alive.delete(1);
+  tick();
+  assert.equal(events.length, 0);
   alive.delete(2);
   tick();
-  assert.equal(writes, 2);
+  assert.equal(events.length, 0);
+  alive.delete(1);
+  // A read may already prune the dead lease before the publisher runs.
+  assert.equal(context.currentBrowserState(first).busy, false);
+  tick();
+  assert.equal(writes, 4);
+  assert.equal(events.length, 1);
   assert.equal(events.at(-1).channel, 'browser:panels-changed');
   assert.equal(events.at(-1).value.find(value => value.memberId === 'alice').busy, false);
   assert.equal(events.at(-1).value.find(value => value.memberId === 'bob').busy, true);
@@ -87,6 +96,15 @@ test('existing endpoint heartbeat reconciles dead leases without clearing anothe
   alive.delete(3);
   tick();
   assert.equal(events.at(-1).value.find(value => value.memberId === 'bob').busy, false);
+  assert.equal(events.length, 2);
+  tick();
+  assert.equal(events.length, 2);
+  second.leases.set('b3', 4);
+  alive.add(4);
+  context.emitBrowserPanels();
+  assert.equal(events.at(-1).value.find(value => value.memberId === 'bob').busy, true);
+  tick();
+  assert.equal(events.length, 3);
 });
 
 test('SDK run-code tools are listed; close/install/tab management remain shell-owned', () => {

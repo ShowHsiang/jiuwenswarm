@@ -412,6 +412,17 @@ test('late getState cannot restore a busy icon after a newer idle state event', 
   assert.equal(container.querySelector('.desktop-browser-loading'), null);
 });
 
+test('late getState cannot overwrite a newer panels snapshot', async () => {
+  panels = [panel('one', 'alice')];
+  const oldState = panels[0];
+  let resolveState;
+  await mountPane({ getState: () => new Promise(resolve => { resolveState = resolve; }) });
+  await act(async () => emit([{ ...oldState, busy: false }]));
+  assert.equal(container.querySelector('.desktop-browser-loading'), null);
+  await act(async () => resolveState(oldState));
+  assert.equal(container.querySelector('.desktop-browser-loading'), null);
+});
+
 test('pane waits for existing targets and opens a busy member without creating a default page', async () => {
   let resolve;
   window.jiuwenDesktop.browser.listPanels = () => new Promise(done => { resolve = done; });

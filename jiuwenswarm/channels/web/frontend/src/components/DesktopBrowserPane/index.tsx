@@ -101,7 +101,6 @@ export function DesktopBrowserPane({ sessionId }: { sessionId: string }) {
     setAddress(DEFAULT_BROWSER_URL);
     void desktop.browser.getState(panelId).then((state) => {
       if (!active || receivedState) return;
-      setPanels((current) => current.map((panel) => panel.panelId === state.panelId ? state : panel));
       setBrowserState(state);
       if (state.url) setAddress(state.url);
     });
