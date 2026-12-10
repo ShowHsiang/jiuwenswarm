@@ -1350,12 +1350,9 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     if (!(webClient instanceof WebHttpClient)) return;
     const httpClient: WebHttpClient = webClient;
     const sessionId = activeSessionId ?? '';
-    if (
-      !isEnterprise()
-      || activeSessionMode !== 'team'
-      || !sessionId
-      || sessionId === NEW_CONVERSATION_ID
-    ) {
+    // 团队过程靠这条直播。普通对话没有常驻 WebSocket，回答结束后的
+    // prompt_suggestion.ready 也只能从这里送到页面。
+    if (!isEnterprise() || !sessionId || sessionId === NEW_CONVERSATION_ID) {
       httpClient.closeSessionLive();
       return;
     }
@@ -1363,7 +1360,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     return () => {
       httpClient.closeSessionLive();
     };
-  }, [activeSessionId, activeSessionMode, isConnected]);
+  }, [activeSessionId, isConnected]);
 
   const flushPendingStreamDelta = useCallback((sessionId: string) => {
     const streamId = useChatStore.getState().getRuntime(sessionId)?.currentStreamId;
@@ -6582,6 +6579,17 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           }
         }
       }),
+      webClient.on('chat.ask_user_question_expired', ({ payload }) => {
+        const sessionId = resolveEventSessionId(payload);
+        if (!sessionId) return;
+        const data = payload as Record<string, unknown>;
+        const store = useChatStore.getState();
+        for (const question of store.getRuntime(sessionId)?.pendingQuestions ?? []) {
+          if (question.request_id === data.request_id && question.source === data.source) {
+            store.consumePendingQuestion(sessionId, question);
+          }
+        }
+      }),
       webClient.on('chat.ask_user_question', ({ payload }) => {
         const sessionId = resolveEventSessionId(payload);
         if (!sessionId) return;
@@ -6616,6 +6624,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
             ? questionPayload.plan_language
             : undefined;
         const normalizedPayload: AskUserQuestionPayload = {
+          skill_approval_card: (questionPayload.skill_approval_card ?? questionPayload['x-skill-approval-card']) as AskUserQuestionPayload['skill_approval_card'],
           request_id: typeof questionPayload.request_id === 'string' ? questionPayload.request_id : '',
           source: typeof questionPayload.source === 'string' ? questionPayload.source : undefined,
           questions,

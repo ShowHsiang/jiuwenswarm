@@ -14,6 +14,7 @@ import { DefinitionUploadDialog } from './AgentGroupUploadDialog';
 import { GroupCatalogPage } from './GroupCatalogPage';
 import { PendingConnectorModals, usePendingConnectorFlow } from '../ConnectorMarket/usePendingConnectorFlow';
 import { useConnectorStore } from '../../stores/connectorStore';
+import { useSessionStore } from '../../stores/sessionStore';
 import { seedAgentCatalog } from '../../stores/agentCatalogStore';
 import { seedSelectedAgentGroup } from '../../stores/agentGroupCatalogSeed';
 import {
@@ -281,6 +282,7 @@ export function AgentManagementPanel({
     createPendingInstallQueue(),
   );
   const [draft, setDraft] = useState<AgentDraft>(EMPTY_DRAFT);
+  const initialAgentDraft = useRef(EMPTY_DRAFT);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -1185,6 +1187,7 @@ export function AgentManagementPanel({
     setCreateMenuOpen(false);
     setMineKind('agent');
     setDraft(EMPTY_DRAFT);
+    initialAgentDraft.current = EMPTY_DRAFT;
     setEditingId(null);
     setCreateError(null);
     setActionNotice(null);
@@ -1204,12 +1207,20 @@ export function AgentManagementPanel({
     void loadSkills({ includeTeamMarketplace: true });
   };
 
+  // Compare against the values actually loaded into the editor. A rejected
+  // confirmation leaves the current editor and its draft in place.
+  const confirmEditorSwitch = (dirty: boolean, proceed: () => void) => {
+    if (!dirty || window.confirm(t('agentManagement.form.unsavedTabConfirm'))) proceed();
+  };
+
   const handleEdit = async (id: string) => {
     setActionNotice(null);
     setCreateError(null);
     try {
       const detail = state.detail?.id === id ? state.detail : await client.getDefinition(id);
-      setDraft(detailToDraft(detail));
+      const loadedDraft = detailToDraft(detail);
+      initialAgentDraft.current = loadedDraft;
+      setDraft(loadedDraft);
       setEditingId(id);
       setView('create');
       if (state.skillsStatus === 'idle') void loadSkills();
@@ -1313,6 +1324,19 @@ export function AgentManagementPanel({
     setActionNotice(null);
     try {
       await client.deleteDefinition(id);
+      // 会话页可能还选着这个专家：不清的话输入栏会一直挂着已删除的专家，发消息也会
+      // 因为携带不存在的专家 id 而报错。「使用/快捷输入」入口写入的是
+      // runtimePackageName，所以按定义 id + runtimePackageName 双标识匹配。
+      // 放在 loadCatalog 之前：删除成功即生效，不依赖目录刷新结果。
+      const deletedItem = catalogRef.current.find(
+        (entry) => entry.id === id || entry.runtimePackageName === id,
+      );
+      const identities = [...new Set(
+        [id, deletedItem?.runtimePackageName].filter(
+          (value): value is string => typeof value === 'string' && value.trim().length > 0,
+        ),
+      )];
+      useSessionStore.getState().clearAgentSelectionForAgent(identities);
       await loadCatalog();
       setView('mine');
       showActionSuccess(t('agentManagement.states.deleteSuccess', { name }));
@@ -1725,7 +1749,10 @@ export function AgentManagementPanel({
           onReloadMcps={loadMcps}
           onInstallSkill={(skill) => handleInstallSkill(skill, showActionError)}
           installingSkillId={busySkillId}
-          onCreateGroup={openGroupCreate}
+          onCreateGroup={() => confirmEditorSwitch(
+            JSON.stringify(draft) !== JSON.stringify(initialAgentDraft.current),
+            openGroupCreate,
+          )}
           onCancel={() => {
             setEditingId(null);
             setDraft(EMPTY_DRAFT);
@@ -1782,7 +1809,10 @@ export function AgentManagementPanel({
           installingSkillId={busySkillId}
           onInstallAgent={(id) => { void handleInstall(id, { includeTeamCompatibility: true }); }}
           installingAgentIds={busyIds}
-          onCreateAgent={openCreate}
+          onCreateAgent={() => confirmEditorSwitch(
+            JSON.stringify(groupDraft) !== JSON.stringify(EMPTY_GROUP_DRAFT),
+            openCreate,
+          )}
           onCancel={() => { setActionNotice(null); setView('mine'); setMineKind('group'); }}
           onSave={handleGroupCreate}
         />

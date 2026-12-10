@@ -1,6 +1,10 @@
 
 import { isEnterprise } from '../../edition';
 import {
+  PRESENTATION_LAUNCHER_AVOID_ATTRIBUTE,
+  usePresentationLauncherObstacle,
+} from '../../utils/presentationLauncherObstacle';
+import {
   useState,
   useRef,
   useCallback,
@@ -995,8 +999,12 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   const extensionPanelRef = useRef<HTMLDivElement>(null);
   const composerFrameRef = useRef<HTMLDivElement>(null);
   const composerSuggestionMenuRef = useRef<HTMLDivElement>(null);
+  // Floating presentation launchers anchored to the bottom-right corner must
+  // move before they cover the send button and model picker.
+  usePresentationLauncherObstacle(composerFrameRef);
   const compactingSessionIdsRef = useRef<Set<string>>(new Set());
   const designLandingGateRef = useRef(false);
+  const [checkingDesignModels, setCheckingDesignModels] = useState(false);
   const compactStartedAtRef = useRef<Map<string, number>>(new Map());
   const skillPanelRef = useRef<HTMLDivElement>(null);
   const swarmflowConfigBtnRef = useRef<HTMLButtonElement>(null);
@@ -1029,7 +1037,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   // Design mode reuses this composer for the old DesignerLanding page. The first
   // prompt is a one-shot compose: no abort, and no second prompt while it runs.
   const isDesignLanding = workMode === 'design' && activeSessionId === NEW_CONVERSATION_ID;
-  const landingSubmitting = (isDesignLanding && isProcessing) || startingFirstConversation;
+  const landingSubmitting = (isDesignLanding && (checkingDesignModels || isProcessing)) || startingFirstConversation;
   const composerDisabled =
     agentGroupUnavailable ||
     organizationTeamUnavailable ||
@@ -3090,13 +3098,22 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     if (isDesignLanding) {
       if (designLandingGateRef.current) return;
       designLandingGateRef.current = true;
+      setCheckingDesignModels(true);
       let modelProblem: string | null = null;
       try {
         modelProblem = await designLandingModelProblem();
       } finally {
         designLandingGateRef.current = false;
+        setCheckingDesignModels(false);
       }
       if (modelProblem) return;
+      // Navigation or an external draft update can still happen while the editor is locked.
+      const stillOnDesignLanding = useChatStore.getState().activeSessionId === NEW_CONVERSATION_ID
+        && useWorkspaceStore.getState().workMode === 'design';
+      if (!stillOnDesignLanding || !inputRef.current || extractRichContent() !== richContent) return;
+      const currentAttachments = attachmentsRef.current;
+      if (currentAttachments.length !== attachments.length
+        || currentAttachments.some((item, index) => item !== attachments[index])) return;
     }
 
     const sid = useChatStore.getState().activeSessionId;
@@ -4383,6 +4400,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
             isCompactRunning && 'chat-input-container--command-pending',
           )}
           data-testid="chat-panel-input-container"
+          {...{ [PRESENTATION_LAUNCHER_AVOID_ATTRIBUTE]: '' }}
           onDragOver={handleFileDragOver}
           onDrop={handleFileDrop}
         >
@@ -5321,13 +5339,13 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                           </div>
                         )}
                         <LeaderHarnessOption
-                          visible={isTeamMode}
+                          visible={isTeamMode && !enterprise}
                           value={teamLeaderHarness}
                           config={teamLeaderHarnessConfig}
                           disabled={teamDispatchToggleDisabled}
                           onChange={setTeamLeaderHarness}
                         />
-                        {isTeamMode && (
+                        {isTeamMode && !enterprise && (
                           <div
                             className={cx(
                               'chat-mode-select__option',

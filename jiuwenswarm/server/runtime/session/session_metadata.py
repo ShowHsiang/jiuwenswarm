@@ -4,6 +4,7 @@ from __future__ import annotations
 
 
 import copy
+from collections.abc import Callable
 import contextvars
 from concurrent.futures import Future
 from dataclasses import dataclass, field as dataclass_field, replace as dataclass_replace
@@ -28,6 +29,7 @@ from agent_gateway.common.mode_matrix import (
     deprecate_mode,
     is_new_canonical_mode,
     is_team_mode,
+    is_team_plan_mode,
 )
 
 from jiuwenswarm.common.cron_session import cron_session_has_job_identity
@@ -369,6 +371,7 @@ def compare_and_set_session_mode(
     *,
     channel_id: str,
     user_id: str,
+    recheck_team_plan: Callable[[], None] | None = None,
 ) -> tuple[str | None, dict[str, Any], bool]:
     """Commit a mode change while keeping the Session's project index fixed."""
     from jiuwenswarm.server.runtime.session import lifecycle as lc
@@ -412,6 +415,10 @@ def compare_and_set_session_mode(
                     raise SessionModeConflictError(
                         f"session mode changed from {expected_mode!r} to {previous_mode!r}"
                     )
+            if is_team_plan_mode(target_mode):
+                if recheck_team_plan is None:
+                    raise SessionModeConflictError("Team Plan admission must be verified. Retry the request.")
+                recheck_team_plan()
             revision = _mode_revision(current.get("mode_revision")) + 1
             options = _MetadataWriteOptions(
                 merge_fields=frozenset({"mode", "mode_revision"}),
@@ -483,8 +490,8 @@ def _bump_rebind_gen(session_id: str) -> None:
 
 # 会话标题自动生成的截取长度
 _TITLE_MAX_LEN = 50
-# 心跳任务会话目录前缀，不参与 session.list 等列表展示
-_EPHEMERAL_PROBE_SESSION_PREFIXES = ("health_check_", "heartbeat_")
+# Skip internal directories (including .prewarm) and transient probe sessions.
+_NON_LISTABLE_SESSION_PREFIXES = (".", "health_check_", "heartbeat_")
 _DELIVERY_KIND_SERVER_PUSH = "server_push"
 # user_id 白名单: 仅允许字母数字及 _-, 拒绝路径遍历字符
 _SAFE_USER_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -1337,7 +1344,7 @@ def _merge_rebound_fields(current: dict[str, Any], metadata: dict[str, Any]) -> 
     rebind。这里以磁盘当前值为准覆盖这几个字段, 其余字段仍用快照值。
     """
     merged = metadata.copy()
-    for field in ("project_id", "project_dir", "work_mode", "channel_metadata"):
+    for field in ("project_id", "project_dir", "work_mode", "mode", "channel_metadata"):
         if field in current:
             merged[field] = current[field]
     return merged
@@ -1712,7 +1719,7 @@ def init_session_metadata(
     from jiuwenswarm.runtime.app_role import normalize_execution_profile, normalize_npc_team
 
     execution_profile, role_instructions = normalize_execution_profile(
-        execution_profile, role_instructions, channel_id=channel_id,
+        execution_profile, role_instructions,
     )
     if npc_session or execution_profile == APP_ROLE_PROFILE:
         metadata["npc_session"] = True
@@ -2284,8 +2291,11 @@ def sync_session_request_metadata(
         if is_chat_turn:
             metadata["last_message_at"] = _current_timestamp()
 
+    changed_fields = _changed_fields(before, metadata)
+    # Commit explicit TUI role changes before a subsequent project rebind reads the disk.
     _enqueue_write(session_id, metadata, preserve_pin_fields=True,
-                   merge_fields=_changed_fields(before, metadata))
+                   sync_write=channel_id == "tui" and "mode" in changed_fields,
+                   merge_fields=changed_fields)
     # Execution fallback may come from legacy metadata rather than the request.
     if not is_agentos_workspace_fallback(
         channel_id=channel_id,
@@ -2611,7 +2621,7 @@ def set_session_pinned(session_id: str, pinned: bool) -> tuple[bool, int] | None
                     if not session_dir.is_dir():
                         continue
                     sid = session_dir.name
-                    if sid.startswith(_EPHEMERAL_PROBE_SESSION_PREFIXES):
+                    if sid.startswith(_NON_LISTABLE_SESSION_PREFIXES):
                         continue
                     state = lc.state("session", sid)
                     if lc.logically_deleted(state) or lc.logically_archived(state):
@@ -2715,6 +2725,10 @@ def rebind_session_project(
     metadata["project_id"] = (project_id or "").strip()
     metadata["project_dir"] = clean_dir
     metadata["work_mode"] = normalize_work_mode(work_mode)
+    current_mode = normalize_switchable_session_mode(metadata.get("mode"))
+    if current_mode is not None:
+        role, _, phase = current_mode.split(".")
+        metadata["mode"] = f"{role}.{metadata['work_mode']}.{phase}"
     # 同步 channel_metadata.project_dir / cwd：/resume 的 current-dir 过滤
     # 优先读 channel_metadata（见 resolve_tui_session_project_path），只改顶层
     # project_dir 会导致会话仍被归到旧目录。
@@ -2745,7 +2759,7 @@ def rebind_session_project(
         metadata,
         sync_write=True,
         preserve_pin_fields=True,
-        merge_fields=frozenset({"project_id", "project_dir", "work_mode", "channel_metadata"}),
+        merge_fields=frozenset({"project_id", "project_dir", "work_mode", "mode", "channel_metadata"}),
     )
     return metadata
 
@@ -3024,7 +3038,7 @@ def get_all_sessions_metadata(
             continue
 
         session_id = session_dir.name
-        if session_id.startswith(_EPHEMERAL_PROBE_SESSION_PREFIXES):
+        if session_id.startswith(_NON_LISTABLE_SESSION_PREFIXES):
             continue
         state = lc.state("session", session_id)
         # Lifecycle state is authoritative for visibility: archive and delete
@@ -3188,7 +3202,7 @@ def _collect_all_sessions_metadata(
         if not session_dir.is_dir():
             continue
         sid = session_dir.name
-        if sid.startswith(_EPHEMERAL_PROBE_SESSION_PREFIXES):
+        if sid.startswith(_NON_LISTABLE_SESSION_PREFIXES):
             continue
         state = lc.state("session", sid)
         if lc.session_paths(sid, sessions_root=sessions_dir)[1].exists():
